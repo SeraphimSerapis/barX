@@ -1,0 +1,390 @@
+import Darwin
+import Foundation
+
+public enum IPCTransportError: Error, LocalizedError, Sendable, Equatable {
+    case pathTooLong(String, limit: Int)
+    case socketUnavailable(String, errno: Int32)
+    case serverAlreadyRunning(String)
+    case systemError(String, errno: Int32)
+    case payloadTooLarge(Int, max: Int)
+    case unauthorizedPeer
+    case invalidResponse(String)
+    case closed
+
+    public var errorDescription: String? {
+        switch self {
+        case let .pathTooLong(path, limit):
+            return "Socket path exceeds \(limit) bytes: \(path)"
+        case let .socketUnavailable(path, code):
+            return "BarX IPC socket unavailable at \(path) (\(String(cString: strerror(code))))"
+        case let .serverAlreadyRunning(path):
+            return "Another BarX IPC server is already listening at \(path)"
+        case let .systemError(context, code):
+            return "\(context): \(String(cString: strerror(code)))"
+        case let .payloadTooLarge(size, max):
+            return "IPC payload size \(size) bytes exceeds limit of \(max) bytes"
+        case .unauthorizedPeer:
+            return "Rejected IPC peer with mismatched effective user ID"
+        case let .invalidResponse(detail):
+            return "Invalid IPC response: \(detail)"
+        case .closed:
+            return "IPC connection closed"
+        }
+    }
+}
+
+public enum IPCTransport {
+    public static let maxRequestBytes = 64 * 1024
+    public static let maxResponseBytes = 4 * 1024 * 1024
+    public static let ioTimeoutSeconds: Int = 5
+
+    public static var defaultSocketPath: String {
+        if let override = ProcessInfo.processInfo.environment[IPCProtocol.socketEnvVar],
+           !override.isEmpty {
+            return override
+        }
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("BarX", isDirectory: true)
+            .appendingPathComponent("barx.sock", isDirectory: false)
+            .path
+    }
+
+    static var sunPathLimit: Int {
+        // Reserve 1 byte for NUL terminator.
+        MemoryLayout.size(ofValue: sockaddr_un().sun_path) - 1
+    }
+
+    static func makeSockAddr(path: String) throws -> (sockaddr_un, socklen_t) {
+        let utf8 = Array(path.utf8)
+        guard utf8.count <= sunPathLimit else {
+            throw IPCTransportError.pathTooLong(path, limit: sunPathLimit)
+        }
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &addr.sun_path) { buffer in
+            buffer.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, byte) in utf8.enumerated() {
+                buffer[i] = byte
+            }
+        }
+        let length = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + utf8.count + 1)
+        addr.sun_len = UInt8(length)
+        return (addr, length)
+    }
+
+    static func configureSocketTimeouts(fd: Int32, seconds: Int) {
+        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        withUnsafePointer(to: &tv) { ptr in
+            let size = socklen_t(MemoryLayout<timeval>.size)
+            _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, size)
+            _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, size)
+        }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    static func writeAll(fd: Int32, data: Data) throws {
+        try data.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress else { return }
+            var totalSent = 0
+            while totalSent < rawBuffer.count {
+                let sent = Darwin.send(fd, base.advanced(by: totalSent), rawBuffer.count - totalSent, 0)
+                if sent < 0 {
+                    if errno == EINTR { continue }
+                    throw IPCTransportError.systemError("Socket write failed", errno: errno)
+                }
+                if sent == 0 {
+                    throw IPCTransportError.closed
+                }
+                totalSent += sent
+            }
+        }
+    }
+
+    /// Reads bytes until newline (`\n`) or EOF. Throws `payloadTooLarge` if more than `maxBytes` are received.
+    static func readLine(fd: Int32, maxBytes: Int) throws -> Data {
+        var result = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let received = Darwin.recv(fd, &chunk, chunk.count, 0)
+            if received < 0 {
+                if errno == EINTR { continue }
+                throw IPCTransportError.systemError("Socket read failed", errno: errno)
+            }
+            if received == 0 {
+                break
+            }
+            if let newlineIndex = chunk[0..<received].firstIndex(of: 0x0A) {
+                let needed = newlineIndex
+                if result.count + needed > maxBytes {
+                    throw IPCTransportError.payloadTooLarge(result.count + needed, max: maxBytes)
+                }
+                result.append(contentsOf: chunk[0..<needed])
+                break
+            } else {
+                if result.count + received > maxBytes {
+                    throw IPCTransportError.payloadTooLarge(result.count + received, max: maxBytes)
+                }
+                result.append(contentsOf: chunk[0..<received])
+            }
+        }
+        return result
+    }
+
+    static func connectSocket(path: String, timeoutSeconds: Int) throws -> Int32 {
+        var (addr, addrLen) = try makeSockAddr(path: path)
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw IPCTransportError.systemError("Could not create Unix socket", errno: errno)
+        }
+        configureSocketTimeouts(fd: fd, seconds: timeoutSeconds)
+
+        let result = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, addrLen)
+            }
+        }
+        if result != 0 {
+            let code = errno
+            close(fd)
+            if code == ENOENT || code == ECONNREFUSED {
+                throw IPCTransportError.socketUnavailable(path, errno: code)
+            }
+            throw IPCTransportError.systemError("Could not connect to socket \(path)", errno: code)
+        }
+        return fd
+    }
+}
+
+public final class LocalIPCServer: @unchecked Sendable {
+    public typealias RequestHandler = @Sendable (IPCRequest) async -> IPCResponse
+
+    public let socketPath: String
+    private let handler: RequestHandler
+    private let lock = NSLock()
+    private var listeningFD: Int32 = -1
+    private var ownsSocketFile = false
+    private var isStopping = false
+    private var acceptThread: Thread?
+
+    public init(socketPath: String = IPCTransport.defaultSocketPath, handler: @escaping RequestHandler) {
+        self.socketPath = socketPath
+        self.handler = handler
+    }
+
+    public func start() throws {
+        lock.lock()
+        guard listeningFD < 0 else {
+            lock.unlock()
+            return
+        }
+        isStopping = false
+        lock.unlock()
+
+        var (addr, addrLen) = try IPCTransport.makeSockAddr(path: socketPath)
+
+        // Ensure parent directory exists with owner-only permissions.
+        let parentURL = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: parentURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+        )
+        _ = chmod(parentURL.path, 0o700)
+
+        // Check existing path: refuse to hijack a live server, only unlink stale sockets.
+        var statBuf = stat()
+        if lstat(socketPath, &statBuf) == 0 {
+            if (statBuf.st_mode & S_IFMT) != S_IFSOCK {
+                throw IPCTransportError.systemError("Existing path is not a socket: \(socketPath)", errno: EEXIST)
+            }
+            do {
+                let probeFD = try IPCTransport.connectSocket(path: socketPath, timeoutSeconds: 1)
+                close(probeFD)
+                throw IPCTransportError.serverAlreadyRunning(socketPath)
+            } catch IPCTransportError.socketUnavailable(_, let code) where code == ECONNREFUSED || code == ENOENT {
+                if unlink(socketPath) != 0 && errno != ENOENT {
+                    throw IPCTransportError.systemError("Could not remove stale socket \(socketPath)", errno: errno)
+                }
+            }
+        }
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw IPCTransportError.systemError("Could not create listening socket", errno: errno)
+        }
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, addrLen)
+            }
+        }
+        if bindResult != 0 {
+            let code = errno
+            close(fd)
+            throw IPCTransportError.systemError("Could not bind socket \(socketPath)", errno: code)
+        }
+
+        if chmod(socketPath, 0o600) != 0 {
+            let code = errno
+            close(fd)
+            _ = unlink(socketPath)
+            throw IPCTransportError.systemError("Could not chmod socket \(socketPath)", errno: code)
+        }
+
+        if listen(fd, 16) != 0 {
+            let code = errno
+            close(fd)
+            _ = unlink(socketPath)
+            throw IPCTransportError.systemError("Could not listen on socket \(socketPath)", errno: code)
+        }
+
+        lock.lock()
+        listeningFD = fd
+        ownsSocketFile = true
+        let thread = Thread { [weak self] in
+            self?.runAcceptLoop(listeningFD: fd)
+        }
+        thread.name = "BarX.IPC.Accept"
+        acceptThread = thread
+        lock.unlock()
+
+        thread.start()
+    }
+
+    public func stop() {
+        lock.lock()
+        isStopping = true
+        let fd = listeningFD
+        let shouldUnlink = ownsSocketFile
+        listeningFD = -1
+        ownsSocketFile = false
+        acceptThread = nil
+        lock.unlock()
+
+        if fd >= 0 {
+            _ = shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+        if shouldUnlink {
+            _ = unlink(socketPath)
+        }
+    }
+
+    deinit {
+        stop()
+    }
+
+    private func runAcceptLoop(listeningFD: Int32) {
+        while true {
+            var clientAddr = sockaddr_un()
+            var clientLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.accept(listeningFD, sockPtr, &clientLen)
+                }
+            }
+            if clientFD < 0 {
+                let code = errno
+                if code == EINTR {
+                    continue
+                }
+                lock.lock()
+                let stopping = isStopping
+                lock.unlock()
+                if stopping || code == EBADF || code == EINVAL {
+                    return
+                }
+                continue
+            }
+
+            let handler = self.handler
+            Task.detached(priority: .userInitiated) {
+                await Self.handleClient(fd: clientFD, handler: handler)
+            }
+        }
+    }
+
+    private static func handleClient(fd: Int32, handler: RequestHandler) async {
+        defer { close(fd) }
+
+        var euid: uid_t = 0
+        var egid: gid_t = 0
+        if getpeereid(fd, &euid, &egid) != 0 || euid != geteuid() {
+            return
+        }
+
+        IPCTransport.configureSocketTimeouts(fd: fd, seconds: IPCTransport.ioTimeoutSeconds)
+
+        let response: IPCResponse
+        do {
+            let line = try IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxRequestBytes)
+            guard !line.isEmpty else {
+                return
+            }
+            let request: IPCRequest
+            do {
+                request = try JSONDecoder().decode(IPCRequest.self, from: line)
+            } catch {
+                try? writeResponse(.failure(code: "invalid_request", message: error.localizedDescription), to: fd)
+                return
+            }
+            response = await handler(request)
+        } catch let err as IPCTransportError {
+            switch err {
+            case .payloadTooLarge:
+                try? writeResponse(.failure(code: "payload_too_large", message: err.localizedDescription), to: fd)
+            default:
+                break
+            }
+            return
+        } catch {
+            return
+        }
+
+        try? writeResponse(response, to: fd)
+    }
+
+    private static func writeResponse(_ response: IPCResponse, to fd: Int32) throws {
+        var encoded = try JSONEncoder().encode(response)
+        encoded.append(0x0A)
+        try IPCTransport.writeAll(fd: fd, data: encoded)
+    }
+}
+
+public struct LocalIPCClient: Sendable {
+    public let socketPath: String
+    public let timeoutSeconds: Int
+
+    public init(
+        socketPath: String = IPCTransport.defaultSocketPath,
+        timeoutSeconds: Int = IPCTransport.ioTimeoutSeconds
+    ) {
+        self.socketPath = socketPath
+        self.timeoutSeconds = timeoutSeconds
+    }
+
+    public func send(_ request: IPCRequest) throws -> IPCResponse {
+        var payload = try JSONEncoder().encode(request)
+        if payload.count > IPCTransport.maxRequestBytes {
+            throw IPCTransportError.payloadTooLarge(payload.count, max: IPCTransport.maxRequestBytes)
+        }
+        payload.append(0x0A)
+
+        let fd = try IPCTransport.connectSocket(path: socketPath, timeoutSeconds: timeoutSeconds)
+        defer { close(fd) }
+
+        try IPCTransport.writeAll(fd: fd, data: payload)
+        let line = try IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxResponseBytes)
+        guard !line.isEmpty else {
+            throw IPCTransportError.invalidResponse("Empty response from server")
+        }
+        do {
+            return try JSONDecoder().decode(IPCResponse.self, from: line)
+        } catch {
+            throw IPCTransportError.invalidResponse(error.localizedDescription)
+        }
+    }
+}

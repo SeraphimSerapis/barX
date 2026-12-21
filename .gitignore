@@ -1,0 +1,12 @@
+.build/
+.swiftpm/
+build/
+.DS_Store
+.env
+.env.*
+*.p12
+*.cer
+*.mobileprovision
+*.key
+*.pem
+*.log

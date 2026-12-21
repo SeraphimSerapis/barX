@@ -1,0 +1,154 @@
+import Darwin
+import Foundation
+import Testing
+@testable import BarXCore
+
+private func makeShortSocketPath() -> String {
+    // Keep well under macOS 104-byte sun_path limit.
+    "/tmp/bx-\(UInt32.random(in: 100000...999999)).sock"
+}
+
+struct IPCTransportTests {
+    @Test func roundTripsRequestsAndRespectsSocketPermissions() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        let server = LocalIPCServer(socketPath: socketPath) { request in
+            switch request.command {
+            case .ping:
+                return .success(id: request.id, result: .pong(version: "0.2.0"))
+            case .schema:
+                return .success(id: request.id, result: .schema(IPCProtocol.makeSchema(defaultSocketPath: socketPath)))
+            case let .setVisibility(targets, tier):
+                return .success(id: request.id, result: .updated(targets: targets, tier: tier))
+            default:
+                return .failure(id: request.id, code: "unsupported", message: "unsupported in test")
+            }
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: socketPath)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let client = LocalIPCClient(socketPath: socketPath)
+        let pong = try client.send(IPCRequest(id: "1", command: .ping))
+        #expect(pong.ok)
+        #expect(pong.id == "1")
+        #expect(pong.schemaVersion == IPCProtocol.ipcSchemaVersion)
+        #expect(pong.result == .pong(version: "0.2.0"))
+
+        let updated = try client.send(IPCRequest(id: "2", command: .setVisibility(targets: ["com.example.a"], tier: .hidden)))
+        #expect(updated.ok)
+        #expect(updated.result == .updated(targets: ["com.example.a"], tier: .hidden))
+
+        let schemaResp = try client.send(IPCRequest(id: "3", command: .schema))
+        #expect(schemaResp.ok)
+        if case let .schema(payload) = schemaResp.result {
+            #expect(payload.schemaVersion == IPCProtocol.ipcSchemaVersion)
+            #expect(payload.commands.contains { $0.op == "indicator" })
+        } else {
+            Issue.record("Expected schema result")
+        }
+    }
+
+    @Test func refusesToHijackLiveServer() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        let first = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "first"))
+        }
+        try first.start()
+        defer { first.stop() }
+
+        let second = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "second"))
+        }
+        do {
+            try second.start()
+            second.stop()
+            Issue.record("Expected serverAlreadyRunning error")
+        } catch IPCTransportError.serverAlreadyRunning {
+            // Expected.
+        }
+
+        let client = LocalIPCClient(socketPath: socketPath)
+        let resp = try client.send(IPCRequest(command: .ping))
+        #expect(resp.result == .pong(version: "first"))
+    }
+
+    @Test func replacesStaleSocketFile() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        // Create and bind a socket without listening/cleaning up to simulate a crashed server.
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        var (addr, len) = try IPCTransport.makeSockAddr(path: socketPath)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, len) }
+        }
+        #expect(rc == 0)
+        close(fd)
+
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "recovered"))
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let resp = try LocalIPCClient(socketPath: socketPath).send(IPCRequest(command: .ping))
+        #expect(resp.result == .pong(version: "recovered"))
+    }
+
+    @Test func rejectsOversizedPath() {
+        let tooLong = "/tmp/" + String(repeating: "a", count: 120) + ".sock"
+        let server = LocalIPCServer(socketPath: tooLong) { req in
+            .success(id: req.id, result: .pong(version: "nope"))
+        }
+        do {
+            try server.start()
+            server.stop()
+            Issue.record("Expected pathTooLong")
+        } catch IPCTransportError.pathTooLong {
+            // Expected.
+        } catch {
+            Issue.record("Unexpected error: \(error)")
+        }
+    }
+
+    @Test func rejectsOversizedRequestPayload() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "ok"))
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let fd = try IPCTransport.connectSocket(path: socketPath, timeoutSeconds: 2)
+        defer { close(fd) }
+
+        var huge = Data(repeating: 0x61, count: IPCTransport.maxRequestBytes + 128)
+        huge.append(0x0A)
+        try? IPCTransport.writeAll(fd: fd, data: huge)
+        let reply = try IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxResponseBytes)
+        let decoded = try JSONDecoder().decode(IPCResponse.self, from: reply)
+        #expect(!decoded.ok)
+        #expect(decoded.error?.code == "payload_too_large")
+    }
+
+    @Test func serverStopUnlinksOwnedSocket() throws {
+        let socketPath = makeShortSocketPath()
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "ok"))
+        }
+        try server.start()
+        #expect(FileManager.default.fileExists(atPath: socketPath))
+        server.stop()
+        #expect(!FileManager.default.fileExists(atPath: socketPath))
+    }
+}
