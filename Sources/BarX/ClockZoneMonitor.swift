@@ -34,15 +34,13 @@ final class ClockZoneMonitor {
     func start() {
         guard globalMonitor == nil, localMonitor == nil else { return }
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            let location = NSEvent.mouseLocation
-            Task { @MainActor in
-                self?.evaluate(location: location)
+            MainActor.assumeIsolated {
+                self?.evaluate(location: NSEvent.mouseLocation)
             }
         }
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-            let location = NSEvent.mouseLocation
-            Task { @MainActor in
-                self?.evaluate(location: location)
+            MainActor.assumeIsolated {
+                self?.evaluate(location: NSEvent.mouseLocation)
             }
             return event
         }

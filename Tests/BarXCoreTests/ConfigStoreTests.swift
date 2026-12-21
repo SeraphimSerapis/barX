@@ -98,5 +98,31 @@ struct ConfigStoreTests {
 
         store.clear()
         #expect(store.load().isEmpty)
+        #expect(store.loadChecked() == .missing)
+    }
+
+    @Test func managedHiddenLedgerReportsCorruptionWithoutDeletingFile() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("managed-hidden.json")
+        let corruptPayload = Data("{not-an-array".utf8)
+        try corruptPayload.write(to: fileURL)
+
+        let store = ManagedHiddenLedgerStore(url: fileURL)
+        switch store.loadChecked() {
+        case .corrupt:
+            break
+        default:
+            Issue.record("Expected corrupt ledger load result")
+        }
+        #expect(try Data(contentsOf: fileURL) == corruptPayload)
+    }
+
+    @Test func upgradesLegacySchemaVersionOnDecode() throws {
+        let legacy = Data(#"{"schemaVersion":1,"defaultVisibility":"hidden"}"#.utf8)
+        let decoded = try JSONDecoder().decode(BarXConfig.self, from: legacy)
+        #expect(decoded.schemaVersion == BarXConfig.currentSchemaVersion)
+        #expect(decoded.defaultVisibility == .hidden)
     }
 }

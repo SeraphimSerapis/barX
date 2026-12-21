@@ -39,7 +39,7 @@ enum MenuBarInventory {
             .appendingPathComponent("Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter.plist")
     }
 
-    /// Scans third-party GUI apps off the main thread with a tight per-app AX timeout.
+    /// Scans third-party GUI apps off the main thread with bounded concurrency and a tight per-app AX timeout.
     static func scan() async -> [ScannedMenuBarItem] {
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let targets: [AppScanTarget] = await MainActor.run {
@@ -57,14 +57,35 @@ enum MenuBarInventory {
                 )
             }
         }
+        guard !targets.isEmpty else { return [] }
 
         return await Task.detached(priority: .userInitiated) {
-            var results: [ScannedMenuBarItem] = []
-            for target in targets {
-                if Task.isCancelled { break }
-                results.append(contentsOf: scanApp(target))
+            let maxConcurrency = min(6, targets.count)
+            return await withTaskGroup(of: [ScannedMenuBarItem].self) { group in
+                var nextIndex = 0
+                for _ in 0..<maxConcurrency {
+                    let target = targets[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        guard !Task.isCancelled else { return [] }
+                        return scanApp(target)
+                    }
+                }
+
+                var results: [ScannedMenuBarItem] = []
+                for await batch in group {
+                    results.append(contentsOf: batch)
+                    if !Task.isCancelled && nextIndex < targets.count {
+                        let target = targets[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            guard !Task.isCancelled else { return [] }
+                            return scanApp(target)
+                        }
+                    }
+                }
+                return results
             }
-            return results
         }.value
     }
 
@@ -172,53 +193,74 @@ enum MenuBarInventory {
         }.value
     }
 
-    /// Menu bar bounds and optional camera-housing notch rect in CG global coordinates (top-left origin).
+    struct ScreenGeometrySnapshot: Sendable {
+        struct Entry: Sendable {
+            let screenRect: CGRect
+            let barRect: CGRect
+            let notchRect: CGRect?
+        }
+
+        let entries: [Entry]
+        let unionBar: CGRect
+
+        func boundsAndNotch(for point: CGPoint? = nil) -> (bounds: CGRect, notchRect: CGRect?) {
+            guard !entries.isEmpty else {
+                return (CGRect(x: 0, y: 0, width: 1440, height: 38), nil)
+            }
+            if let point {
+                if let exact = entries.first(where: { $0.screenRect.contains(point) }) {
+                    return (exact.barRect, exact.notchRect)
+                }
+                if let xMatch = entries.first(where: { $0.barRect.minX <= point.x && point.x <= $0.barRect.maxX }) {
+                    return (xMatch.barRect, xMatch.notchRect)
+                }
+            }
+            return (unionBar, nil)
+        }
+    }
+
+    /// Captures all connected displays' menu bar bounds and notch rects once for batch checks.
     @MainActor
-    static func menuBarBoundsAndNotch(for point: CGPoint? = nil) -> (bounds: CGRect, notchRect: CGRect?) {
+    static func screenSnapshot() -> ScreenGeometrySnapshot {
         let screens = NSScreen.screens
         guard !screens.isEmpty else {
-            return (CGRect(x: 0, y: 0, width: 1440, height: 38), nil)
+            return ScreenGeometrySnapshot(entries: [], unionBar: CGRect(x: 0, y: 0, width: 1440, height: 38))
         }
         let primaryHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? CGDisplayBounds(CGMainDisplayID()).height
 
-        let entries: [(screen: NSScreen, screenRect: CGRect, barRect: CGRect)] = screens.map { screen in
+        let entries: [ScreenGeometrySnapshot.Entry] = screens.map { screen in
             let frame = screen.frame
             let visible = screen.visibleFrame
             let cgMinY = primaryHeight - frame.maxY
             let height = max(24, frame.maxY - visible.maxY)
             let screenRect = CGRect(x: frame.minX, y: cgMinY, width: frame.width, height: frame.height)
             let barRect = CGRect(x: frame.minX, y: cgMinY, width: frame.width, height: max(height, 38))
-            return (screen, screenRect, barRect)
-        }
-
-        func notchRect(for screen: NSScreen, barRect: CGRect) -> CGRect? {
-            guard screen.safeAreaInsets.top > 0,
-                  let leftArea = screen.auxiliaryTopLeftArea,
-                  let rightArea = screen.auxiliaryTopRightArea,
-                  rightArea.minX > leftArea.maxX
-            else {
-                return nil
+            let notch: CGRect?
+            if screen.safeAreaInsets.top > 0,
+               let leftArea = screen.auxiliaryTopLeftArea,
+               let rightArea = screen.auxiliaryTopRightArea,
+               rightArea.minX > leftArea.maxX {
+                notch = CGRect(
+                    x: leftArea.maxX,
+                    y: barRect.minY,
+                    width: rightArea.minX - leftArea.maxX,
+                    height: max(screen.safeAreaInsets.top, barRect.height)
+                )
+            } else {
+                notch = nil
             }
-            return CGRect(
-                x: leftArea.maxX,
-                y: barRect.minY,
-                width: rightArea.minX - leftArea.maxX,
-                height: max(screen.safeAreaInsets.top, barRect.height)
-            )
-        }
-
-        if let point {
-            if let exact = entries.first(where: { $0.screenRect.contains(point) }) {
-                return (exact.barRect, notchRect(for: exact.screen, barRect: exact.barRect))
-            }
-            if let xMatch = entries.first(where: { $0.barRect.minX <= point.x && point.x <= $0.barRect.maxX }) {
-                return (xMatch.barRect, notchRect(for: xMatch.screen, barRect: xMatch.barRect))
-            }
+            return ScreenGeometrySnapshot.Entry(screenRect: screenRect, barRect: barRect, notchRect: notch)
         }
 
         let unionBar = entries.dropFirst().reduce(entries[0].barRect) { $0.union($1.barRect) }
-        return (unionBar, nil)
+        return ScreenGeometrySnapshot(entries: entries, unionBar: unionBar)
+    }
+
+    /// Menu bar bounds and optional camera-housing notch rect in CG global coordinates (top-left origin).
+    @MainActor
+    static func menuBarBoundsAndNotch(for point: CGPoint? = nil) -> (bounds: CGRect, notchRect: CGRect?) {
+        screenSnapshot().boundsAndNotch(for: point)
     }
 
     /// Union menu bar bounds in CG global coordinates (top-left origin) across connected displays.

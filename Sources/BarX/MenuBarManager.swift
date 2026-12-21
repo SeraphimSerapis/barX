@@ -56,6 +56,7 @@ enum RevealError: LocalizedError {
 final class MenuBarManager {
     private(set) var config: BarXConfig
     private(set) var knownApps: [String: ManagedApp] = [:]
+    private(set) var managedThirdPartyApps: [ManagedApp] = []
     private(set) var disallowedBySystemSettings: Set<String> = []
     private(set) var isTrusted = AXIsProcessTrusted()
     private(set) var hidingBackend: HidingBackend
@@ -85,20 +86,8 @@ final class MenuBarManager {
     }
 
     var onRequestToggleFloatingBar: (@MainActor (_ focusSearch: Bool) -> Void)?
-    var onRequestCloseFloatingBar: (@MainActor () -> Void)?
     var onNeedsIndicatorAccess: (@MainActor () -> Void)?
     var isPointerInsideFloatingBar: (@MainActor () -> Bool)?
-
-    var managedThirdPartyApps: [ManagedApp] {
-        knownApps.values
-            .filter { !$0.isApple && !$0.isOwnApp }
-            .sorted { lhs, rhs in
-                if lhs.isRunning != rhs.isRunning { return lhs.isRunning && !rhs.isRunning }
-                let cmp = lhs.appName.localizedCaseInsensitiveCompare(rhs.appName)
-                if cmp != .orderedSame { return cmp == .orderedAscending }
-                return lhs.bundleID < rhs.bundleID
-            }
-    }
 
     var visibleApps: [ManagedApp] {
         managedThirdPartyApps.filter { $0.tier == .visible && !$0.disallowedBySystemSettings }
@@ -127,12 +116,15 @@ final class MenuBarManager {
     @ObservationIgnored private let configStore: BarXConfigStore
     @ObservationIgnored private let managedHiddenStore: ManagedHiddenLedgerStore
     @ObservationIgnored private var managedHiddenBundles: Set<String> = []
+    @ObservationIgnored private var ledgerCorruptionError: String?
+    @ObservationIgnored private var activeControlCenterApply: Task<String?, Never>?
     @ObservationIgnored private var liveItemsByBundle: [String: [ScannedMenuBarItem]] = [:]
     @ObservationIgnored private var token: MenuBarAllowList.Token?
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var revealGeneration = 0
     @ObservationIgnored private var revealTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var launchScanTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var clockExitTask: Task<Void, Never>?
     @ObservationIgnored private var autoRehideTask: Task<Void, Never>?
     @ObservationIgnored private var trustPollTask: Task<Void, Never>?
@@ -171,7 +163,19 @@ final class MenuBarManager {
 
     func start() async {
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
-        managedHiddenBundles = managedHiddenStore.load()
+        switch managedHiddenStore.loadChecked() {
+        case .missing:
+            managedHiddenBundles = []
+            ledgerCorruptionError = nil
+        case let .loaded(ids):
+            managedHiddenBundles = ids
+            ledgerCorruptionError = nil
+        case let .corrupt(reason):
+            managedHiddenBundles = []
+            let message = "Recovery ledger at \(managedHiddenStore.url.path) is corrupt (\(reason)). Preserving file and refusing to modify Menu Bar preferences until inspected or removed."
+            ledgerCorruptionError = message
+            statusMessage = message
+        }
         hasMenuBarAccess = protectionService.hasControlCenterAccess
         observeSystemEvents()
         setupHotKeys()
@@ -179,7 +183,7 @@ final class MenuBarManager {
         syncIPCServer()
 
         // Crash recovery: restore any leftover BarX-hidden Control Center entries before applying fresh state.
-        if hidingBackend == .controlCenter && !managedHiddenBundles.isEmpty {
+        if hidingBackend == .controlCenter && ledgerCorruptionError == nil && !managedHiddenBundles.isEmpty {
             if hasMenuBarAccess {
                 restoreAllManagedHiddenSync()
             } else {
@@ -209,14 +213,14 @@ final class MenuBarManager {
                     if AXIsProcessTrusted() {
                         self.isTrusted = true
                         await self.rescan()
-                        await self.collapse()
+                        await self.collapse(rescanIfNeeded: false)
                         return
                     }
                 }
             }
         } else {
             await rescan()
-            await collapse()
+            await collapse(rescanIfNeeded: false)
         }
     }
 
@@ -225,6 +229,10 @@ final class MenuBarManager {
         trustPollTask = nil
         refreshTask?.cancel()
         refreshTask = nil
+        for task in launchScanTasks.values {
+            task.cancel()
+        }
+        launchScanTasks.removeAll()
         revealTask?.cancel()
         revealTask = nil
         clockExitTask?.cancel()
@@ -289,7 +297,7 @@ final class MenuBarManager {
             statusMessage = nil
             Task {
                 await rescan()
-                await collapse()
+                await collapse(rescanIfNeeded: false)
             }
         }
         return hasMenuBarAccess
@@ -313,7 +321,7 @@ final class MenuBarManager {
             trustPollTask = nil
             Task {
                 await rescan()
-                await collapse()
+                await collapse(rescanIfNeeded: false)
             }
         }
     }
@@ -531,7 +539,7 @@ final class MenuBarManager {
     }
 
     @discardableResult
-    func collapse() async -> String? {
+    func collapse(rescanIfNeeded: Bool = true) async -> String? {
         autoRehideTask?.cancel()
         autoRehideTask = nil
         revealGeneration += 1
@@ -550,10 +558,12 @@ final class MenuBarManager {
         isExpanded = false
         includeAlwaysHidden = false
 
-        if hidingBackend == .controlCenter {
-            await rescan(includeAXInventory: false)
-        } else if token == nil {
-            await rescan(includeAXInventory: true)
+        if rescanIfNeeded {
+            if hidingBackend == .controlCenter {
+                await rescan(includeAXInventory: false)
+            } else if token == nil {
+                await rescan(includeAXInventory: true)
+            }
         }
         return await applyAllowList()
     }
@@ -562,11 +572,12 @@ final class MenuBarManager {
 
     func rescan(includeAXInventory: Bool = true) async {
         isTrusted = AXIsProcessTrusted()
-        hasMenuBarAccess = protectionService.hasControlCenterAccess
         if let trackedData = protectionService.readControlCenterTrackedData(),
            let disallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData) {
+            hasMenuBarAccess = protectionService.isControlCenterPlistWritable
             disallowedBySystemSettings = disallowed.subtracting(managedHiddenBundles)
         } else {
+            hasMenuBarAccess = false
             disallowedBySystemSettings = MenuBarInventory.readDisallowedBundleIDs().subtracting(managedHiddenBundles)
         }
 
@@ -627,6 +638,7 @@ final class MenuBarManager {
         allBundleIDs.formUnion(config.appRules.keys)
 
         let existing = knownApps
+        let screenSnapshot = MenuBarInventory.screenSnapshot()
         var merged: [String: ManagedApp] = [:]
 
         for bundleID in allBundleIDs {
@@ -648,7 +660,7 @@ final class MenuBarManager {
             let lastFrame = firstLive?.frame ?? prev?.lastFrame
             let offScreen: Bool
             if let frame = firstLive?.frame {
-                let (bounds, notchRect) = MenuBarInventory.menuBarBoundsAndNotch(for: CGPoint(x: frame.midX, y: frame.midY))
+                let (bounds, notchRect) = screenSnapshot.boundsAndNotch(for: CGPoint(x: frame.midX, y: frame.midY))
                 offScreen = Layout.isLikelyOffScreenOrNotched(frame, menuBarBounds: bounds, notchRect: notchRect)
             } else {
                 offScreen = false
@@ -680,6 +692,14 @@ final class MenuBarManager {
         }
 
         knownApps = merged
+        managedThirdPartyApps = merged.values
+            .filter { !$0.isApple && !$0.isOwnApp }
+            .sorted { lhs, rhs in
+                if lhs.isRunning != rhs.isRunning { return lhs.isRunning && !rhs.isRunning }
+                let cmp = lhs.appName.localizedCaseInsensitiveCompare(rhs.appName)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.bundleID < rhs.bundleID
+            }
     }
 
     // MARK: - Reveal with Notch Click-Through
@@ -753,6 +773,11 @@ final class MenuBarManager {
                 guard !Task.isCancelled, activeRevealGen == revealGeneration else {
                     return .failure(.cancelled(resolved.appName))
                 }
+            }
+            // On Control Center backend there is no exclusive click-through mode; once a live item is
+            // present and has had a short relayout window, fall through to AXPress instead of waiting 2s.
+            if hidingBackend == .controlCenter && targetItem != nil && elapsed >= .milliseconds(500) {
+                break
             }
             if elapsed >= pollTimeout {
                 break
@@ -965,6 +990,24 @@ final class MenuBarManager {
 
     @discardableResult
     private func applyControlCenterVisibility() async -> String? {
+        while let existing = activeControlCenterApply {
+            _ = await existing.value
+        }
+        let task = Task { @MainActor in
+            await self.applyControlCenterVisibilityOnce()
+        }
+        activeControlCenterApply = task
+        let result = await task.value
+        activeControlCenterApply = nil
+        return result
+    }
+
+    @discardableResult
+    private func applyControlCenterVisibilityOnce() async -> String? {
+        if let ledgerError = ledgerCorruptionError {
+            statusMessage = ledgerError
+            return ledgerError
+        }
         guard let trackedData = protectionService.readControlCenterTrackedData() else {
             hasMenuBarAccess = false
             isExpanded = true
@@ -1021,7 +1064,7 @@ final class MenuBarManager {
         }
 
         let expectedStates = updates.mapValues { Optional($0) }
-        guard protectionService.writeControlCenterTrackedData(updatedData, expectedStates: expectedStates) else {
+        guard await protectionService.writeControlCenterTrackedDataAsync(updatedData, expectedStates: expectedStates) else {
             managedHiddenBundles = inflight
             hasMenuBarAccess = protectionService.hasControlCenterAccess
             let message = "Could not verify write to Control Center Menu Bar preferences. Click Allow Menu Bar Access... to check permissions."
@@ -1044,6 +1087,9 @@ final class MenuBarManager {
     }
 
     private func restoreAllManagedHiddenSync() {
+        guard ledgerCorruptionError == nil else {
+            return
+        }
         guard !managedHiddenBundles.isEmpty else {
             managedHiddenStore.clear()
             return
@@ -1229,16 +1275,25 @@ final class MenuBarManager {
 
     private func observeSystemEvents() {
         let wsCenter = NSWorkspace.shared.notificationCenter
-        let launchNames: [Notification.Name] = [
-            NSWorkspace.didLaunchApplicationNotification,
-            NSWorkspace.didTerminateApplicationNotification,
-        ]
-        for name in launchNames {
-            let observer = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.scheduleRefresh() }
-            }
-            workspaceObservers.append(observer)
+        let launchObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.handleApplicationLaunch(app) }
         }
+        workspaceObservers.append(launchObserver)
+
+        let terminateObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.handleApplicationTerminate(app) }
+        }
+        workspaceObservers.append(terminateObserver)
 
         let wakeObserver = wsCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -1274,6 +1329,79 @@ final class MenuBarManager {
             }
         }
         appObservers.append(activeObserver)
+    }
+
+    private func handleApplicationLaunch(_ app: NSRunningApplication?) {
+        guard let app,
+              MenuBarInventory.isGUIApp(app),
+              let bundleID = app.bundleIdentifier,
+              !bundleID.isEmpty,
+              !MenuBarInventory.isApple(bundleID),
+              bundleID != Bundle.main.bundleIdentifier
+        else {
+            return
+        }
+
+        // On Control Center backend, scan only the newly launched PID so Settings ("Menu bar icons only")
+        // discovers new menu bar apps promptly without paying for a full serial/all-app AX rescan.
+        if hidingBackend == .controlCenter {
+            let pid = app.processIdentifier
+            let appName = app.localizedName ?? bundleID
+            launchScanTasks[bundleID]?.cancel()
+            launchScanTasks[bundleID] = Task { [weak self] in
+                for delay in [1, 4] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, let self else { return }
+                    guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
+                        self.launchScanTasks[bundleID] = nil
+                        return
+                    }
+                    if self.isTrusted {
+                        let items = await MenuBarInventory.scan(pid: pid, bundleID: bundleID, appName: appName)
+                        guard !Task.isCancelled else { return }
+                        if !items.isEmpty {
+                            self.liveItemsByBundle[bundleID] = items
+                        }
+                    }
+                    self.rebuildKnownApps()
+                    if self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
+                        _ = await self.applyAllowList()
+                    }
+                    if !(self.liveItemsByBundle[bundleID]?.isEmpty ?? true) {
+                        break
+                    }
+                }
+                self?.launchScanTasks[bundleID] = nil
+            }
+            return
+        }
+
+        scheduleRefresh()
+    }
+
+    private func handleApplicationTerminate(_ app: NSRunningApplication?) {
+        if let bundleID = app?.bundleIdentifier, !bundleID.isEmpty {
+            launchScanTasks[bundleID]?.cancel()
+            launchScanTasks[bundleID] = nil
+            if let pid = app?.processIdentifier, let existing = liveItemsByBundle[bundleID] {
+                let remaining = existing.filter { $0.pid != pid }
+                if remaining.isEmpty {
+                    liveItemsByBundle.removeValue(forKey: bundleID)
+                } else {
+                    liveItemsByBundle[bundleID] = remaining
+                }
+            }
+        }
+        rebuildKnownApps()
+        refreshTask?.cancel()
+        refreshTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let self else { return }
+            await self.rescan(includeAXInventory: false)
+            if self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
+                _ = await self.applyAllowList()
+            }
+        }
     }
 
     private func scheduleRefresh() {

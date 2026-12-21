@@ -170,6 +170,30 @@ struct IPCTransportTests {
         #expect(perms == 0o755)
     }
 
+    @Test func stopInsideRequestHandlerStillDeliversFinalReply() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        final class Box: @unchecked Sendable {
+            var server: LocalIPCServer?
+        }
+        let box = Box()
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            box.server?.stop()
+            box.server = nil
+            return .success(id: req.id, result: .config(BarXConfig(ipcEnabled: false)))
+        }
+        box.server = server
+        try server.start()
+
+        let client = LocalIPCClient(socketPath: socketPath)
+        let response = try client.send(IPCRequest(id: "disable-ipc", command: .setConfig(key: "ipcEnabled", value: "false")))
+        #expect(response.ok)
+        #expect(response.id == "disable-ipc")
+        #expect(response.result == .config(BarXConfig(ipcEnabled: false)))
+        #expect(!FileManager.default.fileExists(atPath: socketPath))
+    }
+
     @Test func stopRevokesAlreadyConnectedClient() throws {
         let socketPath = makeShortSocketPath()
         defer { _ = unlink(socketPath) }

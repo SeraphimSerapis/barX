@@ -161,6 +161,8 @@ public enum IPCTransport {
 public final class LocalIPCServer: @unchecked Sendable {
     public typealias RequestHandler = @Sendable (IPCRequest) async -> IPCResponse
 
+    @TaskLocal private static var activeRequestContext: (serverID: ObjectIdentifier, fd: Int32)?
+
     private static let maxConcurrentClients = 16
 
     public let socketPath: String
@@ -172,6 +174,7 @@ public final class LocalIPCServer: @unchecked Sendable {
     private var isStopping = false
     private var generation: UInt64 = 0
     private var activeClientFDs: Set<Int32> = []
+    private var gracefulReplyFDs: Set<Int32> = []
     private var acceptThread: Thread?
 
     public init(socketPath: String = IPCTransport.defaultSocketPath, handler: @escaping RequestHandler) {
@@ -265,12 +268,22 @@ public final class LocalIPCServer: @unchecked Sendable {
     }
 
     public func stop() {
+        let callerFD: Int32? = {
+            guard let ctx = Self.activeRequestContext, ctx.serverID == ObjectIdentifier(self) else {
+                return nil
+            }
+            return ctx.fd
+        }()
+
         lock.lock()
         isStopping = true
         generation &+= 1
         let fd = listeningFD
         let shouldUnlink = ownsSocketFile
-        let clientsToClose = activeClientFDs
+        var clientsToClose = activeClientFDs
+        if let callerFD, clientsToClose.remove(callerFD) != nil {
+            gracefulReplyFDs.insert(callerFD)
+        }
         listeningFD = -1
         ownsSocketFile = false
         acceptThread = nil
@@ -298,9 +311,16 @@ public final class LocalIPCServer: @unchecked Sendable {
         return !isStopping && generation == gen
     }
 
+    private func consumeGracefulReply(_ fd: Int32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return gracefulReplyFDs.remove(fd) != nil
+    }
+
     private func finishClientFD(_ fd: Int32) {
         lock.lock()
         activeClientFDs.remove(fd)
+        gracefulReplyFDs.remove(fd)
         lock.unlock()
         close(fd)
     }
@@ -407,8 +427,11 @@ public final class LocalIPCServer: @unchecked Sendable {
                 try? Self.writeResponse(.failure(id: request.id, code: "ipc_disabled", message: "BarX IPC server is stopped."), to: fd)
                 return
             }
-            let response = await handler(request)
-            guard self.isGenerationActive(generation) else {
+            let serverID = ObjectIdentifier(self)
+            let response = await Self.$activeRequestContext.withValue((serverID: serverID, fd: fd)) {
+                await handler(request)
+            }
+            guard self.isGenerationActive(generation) || self.consumeGracefulReply(fd) else {
                 return
             }
             try? Self.writeResponse(response, to: fd)

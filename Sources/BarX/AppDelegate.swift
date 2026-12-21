@@ -51,9 +51,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.onRequestToggleFloatingBar = { [weak self] focusSearch in
             self?.floatingBar?.toggle(focusSearch: focusSearch)
         }
-        manager.onRequestCloseFloatingBar = { [weak self] in
-            self?.floatingBar?.close()
-        }
         manager.isPointerInsideFloatingBar = { [weak self] in
             self?.floatingBar?.isPointerInsidePanel() == true
         }
