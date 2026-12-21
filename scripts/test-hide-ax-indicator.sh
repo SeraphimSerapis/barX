@@ -404,4 +404,62 @@ assert ua["APIUsageLiveActivityHiddenClients"] == ["com.pre.Existing", "com.exte
 PY
 echo "PASS: external client added after hide survives restore"
 
+# 15. macOS 27.4+ fallback-locked mode skips VisibleCC and Control Center writes even when CC plist is unreadable.
+LOCKED_DIR="${TMPDIR_FIXTURE}/locked"
+mkdir -p "${LOCKED_DIR}"
+/usr/bin/python3 - "${LOCKED_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+state = {"version": 1, "clients": [{"client": {"identityKey": "bundle:com.locked.Source"}}]}
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"DisplayInUseState": plistlib.dumps(state, fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({"NSStatusItem VisibleCC Item-0": True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({"NSStatusItem VisibleCC Item-0": True}, f, fmt=plistlib.FMT_BINARY)
+PY
+LOCKED_CUR_BEFORE="$(shasum -a 256 "${LOCKED_DIR}/axvisual-currenthost.plist" | awk '{print $1}')"
+LOCKED_ANY_BEFORE="$(shasum -a 256 "${LOCKED_DIR}/axvisual-anyhost.plist" | awk '{print $1}')"
+chmod 000 "${LOCKED_DIR}/group.com.apple.controlcenter.plist"
+
+LOCKED_DRY="$(HIDE_AX_TEST_FALLBACK_LOCKED=1 "${TARGET}" hide --dry-run --fixture-dir "${LOCKED_DIR}")"
+printf '%s\n' "${LOCKED_DRY}" | grep -q "skipping VisibleCC and Control Center writes"
+test ! -e "${LOCKED_DIR}/backup.json"
+
+LOCKED_HIDE="$(HIDE_AX_TEST_FALLBACK_LOCKED=1 "${TARGET}" hide --fixture-dir "${LOCKED_DIR}")"
+printf '%s\n' "${LOCKED_HIDE}" | grep -q "macOS 27.4+"
+if printf '%s\n' "${LOCKED_HIDE}" | grep -q "AXVisualSupportAgent icon removed"; then
+    echo "FAIL: locked mode must not claim AXVisualSupportAgent icon was removed" >&2
+    chmod 600 "${LOCKED_DIR}/group.com.apple.controlcenter.plist"
+    exit 1
+fi
+test "${LOCKED_CUR_BEFORE}" = "$(shasum -a 256 "${LOCKED_DIR}/axvisual-currenthost.plist" | awk '{print $1}')"
+test "${LOCKED_ANY_BEFORE}" = "$(shasum -a 256 "${LOCKED_DIR}/axvisual-anyhost.plist" | awk '{print $1}')"
+
+LOCKED_STATUS="$(HIDE_AX_TEST_FALLBACK_LOCKED=1 "${TARGET}" status --json --fixture-dir "${LOCKED_DIR}")"
+/usr/bin/python3 - "${LOCKED_STATUS}" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert s["fallbackIconLockedByOS"] is True, s
+assert s["liveActivityHidden"] is True, s
+assert s["hidden"] is False, s
+PY
+echo "PASS: fallback-locked hide updates only Universal Access and reports honest status"
+
+# 16. macOS 27.4+ fallback-locked restore succeeds without Control Center access and leaves VisibleCC untouched.
+HIDE_AX_TEST_FALLBACK_LOCKED=1 "${TARGET}" restore --fixture-dir "${LOCKED_DIR}" >/dev/null
+chmod 600 "${LOCKED_DIR}/group.com.apple.controlcenter.plist"
+test ! -e "${LOCKED_DIR}/backup.json"
+test "${LOCKED_CUR_BEFORE}" = "$(shasum -a 256 "${LOCKED_DIR}/axvisual-currenthost.plist" | awk '{print $1}')"
+test "${LOCKED_ANY_BEFORE}" = "$(shasum -a 256 "${LOCKED_DIR}/axvisual-anyhost.plist" | awk '{print $1}')"
+/usr/bin/python3 - "${LOCKED_DIR}" <<'PY'
+import os, plistlib, sys
+with open(os.path.join(sys.argv[1], "com.apple.universalaccess.plist"), "rb") as f:
+    ua = plistlib.load(f)
+assert "APIUsageLiveActivityHiddenClients" not in ua, ua
+PY
+echo "PASS: fallback-locked restore restores Universal Access without touching Control Center or VisibleCC"
+
 echo "ALL TESTS PASSED"

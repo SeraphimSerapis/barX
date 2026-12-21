@@ -117,7 +117,11 @@ final class MenuBarManager {
     }
 
     var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? BarXVersion.current
+    }
+
+    var appBuildVersion: String {
+        BarXVersion.bundleDisplayVersion(infoDictionary: Bundle.main.infoDictionary)
     }
 
     @ObservationIgnored private let configStore: BarXConfigStore
@@ -160,7 +164,7 @@ final class MenuBarManager {
             self.hidingBackend = .unavailable
         }
         self.hasMenuBarAccess = protectionService.hasControlCenterAccess
-        self.protectionStatus = protectionService.status()
+        self.protectionStatus = protectionService.initialPlaceholderStatus()
     }
 
     // MARK: - Lifecycle
@@ -188,8 +192,7 @@ final class MenuBarManager {
             case let .success(updated):
                 protectionStatus = updated
             case let .failure(error):
-                config.hideProtectionIndicator = false
-                persistConfig()
+                _ = mutateConfig { $0.hideProtectionIndicator = false }
                 statusMessage = error.localizedDescription
                 protectionStatus = await protectionService.statusAsync()
             }
@@ -278,7 +281,7 @@ final class MenuBarManager {
     func requestMenuBarAccess() -> Bool {
         _ = protectionService.requestAccess(for: .controlCenter)
         hasMenuBarAccess = protectionService.hasControlCenterAccess
-        protectionStatus = protectionService.status()
+        refreshProtectionStatus()
         if hasMenuBarAccess {
             if !managedHiddenBundles.isEmpty {
                 restoreAllManagedHiddenSync()
@@ -326,9 +329,12 @@ final class MenuBarManager {
         protectionService.openFullDiskAccessSettings()
     }
 
+    private struct OperationError {
+        let code: String
+        let message: String
+    }
+
     func setProtectionIndicatorHidden(_ hidden: Bool) {
-        config.hideProtectionIndicator = hidden
-        persistConfig()
         Task { @MainActor [weak self] in
             guard let self else { return }
             _ = await self.applyProtectionIndicatorChange(hidden: hidden, navigateOnDenied: true)
@@ -341,11 +347,12 @@ final class MenuBarManager {
         switch result {
         case let .success(updated):
             protectionStatus = updated
-            config.hideProtectionIndicator = false
-            persistConfig()
+            if let saveErr = mutateConfig({ $0.hideProtectionIndicator = false }) {
+                return .failure(ProtectionOverrideError.writeFailed(saveErr))
+            }
             statusMessage = nil
             if !isExpanded || !includeAlwaysHidden {
-                await applyAllowList()
+                _ = await applyAllowList()
             }
         case let .failure(error):
             statusMessage = error.localizedDescription
@@ -354,43 +361,50 @@ final class MenuBarManager {
         return result
     }
 
-    private func applyProtectionIndicatorChange(hidden: Bool, navigateOnDenied: Bool) async -> String? {
+    private func applyProtectionIndicatorChange(hidden: Bool, navigateOnDenied: Bool) async -> OperationError? {
         if hidden {
             switch await protectionService.hideAsync() {
             case let .success(updated):
                 protectionStatus = updated
-                config.hideProtectionIndicator = true
-                persistConfig()
+                if let saveErr = mutateConfig({ $0.hideProtectionIndicator = true }) {
+                    return OperationError(code: "persist_failed", message: saveErr)
+                }
                 statusMessage = nil
                 if !isExpanded || !includeAlwaysHidden {
-                    await applyAllowList()
+                    if let applyErr = await applyAllowList() {
+                        return OperationError(code: "apply_failed", message: applyErr)
+                    }
                 }
                 return nil
             case let .failure(error):
-                config.hideProtectionIndicator = false
-                persistConfig()
+                if config.hideProtectionIndicator {
+                    _ = mutateConfig { $0.hideProtectionIndicator = false }
+                }
                 statusMessage = error.localizedDescription
                 protectionStatus = await protectionService.statusAsync()
                 if navigateOnDenied, case ProtectionOverrideError.universalAccessWriteDenied = error {
                     onNeedsIndicatorAccess?()
                 }
-                return error.localizedDescription
+                return OperationError(code: "indicator_failed", message: error.localizedDescription)
             }
         } else {
             switch await protectionService.restoreAsync() {
             case let .success(updated):
                 protectionStatus = updated
-                config.hideProtectionIndicator = false
-                persistConfig()
+                if let saveErr = mutateConfig({ $0.hideProtectionIndicator = false }) {
+                    return OperationError(code: "persist_failed", message: saveErr)
+                }
                 statusMessage = nil
                 if !isExpanded || !includeAlwaysHidden {
-                    await applyAllowList()
+                    if let applyErr = await applyAllowList() {
+                        return OperationError(code: "apply_failed", message: applyErr)
+                    }
                 }
                 return nil
             case let .failure(error):
                 statusMessage = error.localizedDescription
                 protectionStatus = await protectionService.statusAsync()
-                return error.localizedDescription
+                return OperationError(code: "indicator_failed", message: error.localizedDescription)
             }
         }
     }
@@ -403,8 +417,7 @@ final class MenuBarManager {
 
     func updateConfig(_ mutate: (inout BarXConfig) -> Void) {
         let previous = config
-        mutate(&config)
-        persistConfig()
+        guard mutateConfig(mutate) == nil else { return }
 
         if config.clockZoneFixEnabled != previous.clockZoneFixEnabled {
             setupClockZoneMonitor()
@@ -435,18 +448,17 @@ final class MenuBarManager {
             || config.defaultVisibility != previous.defaultVisibility
             || config.hiddenSystemItems != previous.hiddenSystemItems
         if visibilityChanged && !indicatorChanged && (!isExpanded || !includeAlwaysHidden) {
-            Task { await applyAllowList() }
+            Task { _ = await applyAllowList() }
         }
     }
 
     func setVisibility(bundleID: String, tier: VisibilityTier) {
         guard !bundleID.isEmpty else { return }
+        guard mutateConfig({ $0.appRules[bundleID] = tier }) == nil else { return }
         statusMessage = nil
-        config.appRules[bundleID] = tier
-        persistConfig()
         rebuildKnownApps()
         if !isExpanded || !includeAlwaysHidden {
-            Task { await applyAllowList() }
+            Task { _ = await applyAllowList() }
         }
     }
 
@@ -455,14 +467,16 @@ final class MenuBarManager {
             statusMessage = "Hiding system items is only supported on the macOS 27.0-27.3 assessment-mode backend."
             return
         }
-        if hidden {
-            config.hiddenSystemItems.insert(item.rawValue)
-        } else {
-            config.hiddenSystemItems.remove(item.rawValue)
-        }
-        persistConfig()
+        guard mutateConfig({
+            if hidden {
+                $0.hiddenSystemItems.insert(item.rawValue)
+            } else {
+                $0.hiddenSystemItems.remove(item.rawValue)
+            }
+        }) == nil else { return }
+        statusMessage = nil
         if !isExpanded || !includeAlwaysHidden {
-            Task { await applyAllowList() }
+            Task { _ = await applyAllowList() }
         }
     }
 
@@ -479,20 +493,21 @@ final class MenuBarManager {
 
     // MARK: - Expand / Collapse / Toggle
 
-    func toggle(includeAlwaysHidden: Bool = false) async {
-        statusMessage = nil
+    @discardableResult
+    func toggle(includeAlwaysHidden: Bool = false) async -> String? {
         if isExpanded {
             if includeAlwaysHidden && !self.includeAlwaysHidden {
-                await expand(includeAlwaysHidden: true)
+                return await expand(includeAlwaysHidden: true)
             } else {
-                await collapse()
+                return await collapse()
             }
         } else {
-            await expand(includeAlwaysHidden: includeAlwaysHidden)
+            return await expand(includeAlwaysHidden: includeAlwaysHidden)
         }
     }
 
-    func expand(includeAlwaysHidden: Bool = false) async {
+    @discardableResult
+    func expand(includeAlwaysHidden: Bool = false) async -> String? {
         revealGeneration += 1
         revealTask?.cancel()
         revealTask = nil
@@ -501,17 +516,22 @@ final class MenuBarManager {
         isExpanded = true
         self.includeAlwaysHidden = includeAlwaysHidden
 
+        let applyErr: String?
         if hidingBackend == .controlCenter {
-            await applyAllowList()
+            applyErr = await applyAllowList()
         } else if includeAlwaysHidden || (!AllowListPlanner.hasAnyAlwaysHiddenPolicy(config: config) && config.hiddenSystemItems.isEmpty) {
             releaseAssertion()
+            statusMessage = nil
+            applyErr = nil
         } else {
-            await applyAllowList()
+            applyErr = await applyAllowList()
         }
         scheduleAutoRehideIfNeeded()
+        return applyErr
     }
 
-    func collapse() async {
+    @discardableResult
+    func collapse() async -> String? {
         autoRehideTask?.cancel()
         autoRehideTask = nil
         revealGeneration += 1
@@ -524,21 +544,23 @@ final class MenuBarManager {
             isExpanded = true
             includeAlwaysHidden = false
             rebuildKnownApps()
-            return
+            return nil
         }
 
         isExpanded = false
         includeAlwaysHidden = false
 
-        if hidingBackend == .controlCenter || token == nil {
-            await rescan()
+        if hidingBackend == .controlCenter {
+            await rescan(includeAXInventory: false)
+        } else if token == nil {
+            await rescan(includeAXInventory: true)
         }
-        await applyAllowList()
+        return await applyAllowList()
     }
 
     // MARK: - Scanning & State Merge
 
-    func rescan() async {
+    func rescan(includeAXInventory: Bool = true) async {
         isTrusted = AXIsProcessTrusted()
         hasMenuBarAccess = protectionService.hasControlCenterAccess
         if let trackedData = protectionService.readControlCenterTrackedData(),
@@ -548,9 +570,14 @@ final class MenuBarManager {
             disallowedBySystemSettings = MenuBarInventory.readDisallowedBundleIDs().subtracting(managedHiddenBundles)
         }
 
-        if isTrusted {
+        if includeAXInventory && isTrusted {
             let scanned = await MenuBarInventory.scan()
             liveItemsByBundle = Dictionary(grouping: scanned, by: \.bundleID)
+        } else {
+            let runningIDs = Set(
+                NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)
+            )
+            liveItemsByBundle = liveItemsByBundle.filter { runningIDs.contains($0.key) }
         }
         if config.hideProtectionIndicator {
             let currentProtection = await protectionService.statusAsync()
@@ -564,8 +591,7 @@ final class MenuBarManager {
                 case let .failure(error):
                     protectionStatus = await protectionService.statusAsync()
                     if case ProtectionOverrideError.universalAccessWriteDenied = error {
-                        config.hideProtectionIndicator = false
-                        persistConfig()
+                        _ = mutateConfig { $0.hideProtectionIndicator = false }
                         statusMessage = error.localizedDescription
                     }
                 }
@@ -844,13 +870,13 @@ final class MenuBarManager {
         old?.invalidate()
     }
 
-    private func applyAllowList() async {
+    @discardableResult
+    private func applyAllowList() async -> String? {
         switch hidingBackend {
         case .unavailable:
-            return
+            return nil
         case .controlCenter:
-            await applyControlCenterVisibility()
-            return
+            return await applyControlCenterVisibility()
         case .assessmentMode:
             break
         }
@@ -872,7 +898,8 @@ final class MenuBarManager {
 
         if !plan.shouldAssertRestriction {
             releaseAssertion()
-            return
+            statusMessage = nil
+            return nil
         }
 
         generation += 1
@@ -885,14 +912,16 @@ final class MenuBarManager {
             )
             guard currentGen == generation else {
                 newToken.invalidate()
-                return
+                return nil
             }
             let old = token
             token = newToken
             old?.invalidate()
+            statusMessage = nil
+            return nil
         } catch {
             // Generation guard prevents a stale failed activation from clobbering a newer valid state.
-            guard currentGen == generation else { return }
+            guard currentGen == generation else { return nil }
             let message = error.localizedDescription
             log.error("Allow-list activation failed: \(message, privacy: .public)")
             releaseAssertion()
@@ -901,12 +930,13 @@ final class MenuBarManager {
                 hidingBackend = .controlCenter
                 hasMenuBarAccess = protectionService.hasControlCenterAccess
                 setupClockZoneMonitor()
-                await applyControlCenterVisibility()
-                return
+                return await applyControlCenterVisibility()
             }
             isExpanded = true
             includeAlwaysHidden = false
-            statusMessage = "Could not hide icons: \(message)"
+            let failure = "Could not hide icons: \(message)"
+            statusMessage = failure
+            return failure
         }
     }
 
@@ -933,17 +963,20 @@ final class MenuBarManager {
         return hidden
     }
 
-    private func applyControlCenterVisibility() async {
+    @discardableResult
+    private func applyControlCenterVisibility() async -> String? {
         guard let trackedData = protectionService.readControlCenterTrackedData() else {
             hasMenuBarAccess = false
             isExpanded = true
             includeAlwaysHidden = false
-            statusMessage = "Menu Bar preferences access is required on macOS 27.4 to hide icons. Click Allow Menu Bar Access... to grant it."
-            return
+            let message = "Menu Bar preferences access is required on macOS 27.4 to hide icons. Click Allow Menu Bar Access... to grant it."
+            statusMessage = message
+            return message
         }
         guard let currentDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData) else {
-            statusMessage = "Control Center trackedApplications plist has an unexpected format; refusing to modify it."
-            return
+            let message = "Control Center trackedApplications plist has an unexpected format; refusing to modify it."
+            statusMessage = message
+            return message
         }
 
         let desiredHidden = desiredControlCenterHiddenBundles()
@@ -963,9 +996,10 @@ final class MenuBarManager {
                 }
             }
             hasMenuBarAccess = true
+            statusMessage = nil
             disallowedBySystemSettings = currentDisallowed.subtracting(managedHiddenBundles)
             rebuildKnownApps()
-            return
+            return nil
         }
 
         // Persist the UNION of previous and proposed managed sets BEFORE modifying Control Center.
@@ -974,22 +1008,25 @@ final class MenuBarManager {
         do {
             try managedHiddenStore.save(inflight)
         } catch {
-            statusMessage = "Could not persist recovery ledger: \(error.localizedDescription). Refusing to modify Menu Bar preferences."
-            return
+            let message = "Could not persist recovery ledger: \(error.localizedDescription). Refusing to modify Menu Bar preferences."
+            statusMessage = message
+            return message
         }
 
         guard let updatedData = ControlCenterAllowlist.updatingTrackedData(trackedData, updates: updates) else {
             managedHiddenBundles = inflight
-            statusMessage = "Control Center trackedApplications plist could not be serialized; refusing to modify it."
-            return
+            let message = "Control Center trackedApplications plist could not be serialized; refusing to modify it."
+            statusMessage = message
+            return message
         }
 
         let expectedStates = updates.mapValues { Optional($0) }
         guard protectionService.writeControlCenterTrackedData(updatedData, expectedStates: expectedStates) else {
             managedHiddenBundles = inflight
             hasMenuBarAccess = protectionService.hasControlCenterAccess
-            statusMessage = "Could not verify write to Control Center Menu Bar preferences. Click Allow Menu Bar Access... to check permissions."
-            return
+            let message = "Could not verify write to Control Center Menu Bar preferences. Click Allow Menu Bar Access... to check permissions."
+            statusMessage = message
+            return message
         }
 
         managedHiddenBundles = nextManaged
@@ -1003,6 +1040,7 @@ final class MenuBarManager {
         let refreshedDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: updatedData) ?? currentDisallowed
         disallowedBySystemSettings = refreshedDisallowed.subtracting(managedHiddenBundles)
         rebuildKnownApps()
+        return nil
     }
 
     private func restoreAllManagedHiddenSync() {
@@ -1244,9 +1282,10 @@ final class MenuBarManager {
             for delay in [1, 4] {
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, let self else { return }
-                await self.rescan()
+                let needsAXInventory = self.hidingBackend != .controlCenter || self.config.defaultVisibility != .visible
+                await self.rescan(includeAXInventory: needsAXInventory)
                 if self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
-                    await self.applyAllowList()
+                    _ = await self.applyAllowList()
                 }
             }
         }
@@ -1298,11 +1337,11 @@ final class MenuBarManager {
         }
         switch request.command {
         case .ping:
-            return .success(id: request.id, result: .pong(version: appVersion))
+            return .success(id: request.id, result: .pong(version: appBuildVersion))
 
         case .status:
             let payload = IPCStatusPayload(
-                version: appVersion,
+                version: appBuildVersion,
                 isExpanded: isExpanded,
                 includeAlwaysHidden: includeAlwaysHidden,
                 allowListAvailable: effectiveCanHide,
@@ -1382,19 +1421,19 @@ final class MenuBarManager {
             guard errors.isEmpty else {
                 return .failure(id: request.id, code: "target_error", message: errors.joined(separator: "; "))
             }
-            for id in resolvedIDs {
-                config.appRules[id] = tier
-            }
-            if let saveErr = persistConfig() {
+            if let saveErr = mutateConfig({ next in
+                for id in resolvedIDs {
+                    next.appRules[id] = tier
+                }
+            }) {
                 return .failure(id: request.id, code: "persist_failed", message: saveErr)
             }
             statusMessage = nil
             rebuildKnownApps()
             if !isExpanded || !includeAlwaysHidden {
-                await applyAllowList()
-            }
-            if let statusErr = statusMessage {
-                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+                if let applyErr = await applyAllowList() {
+                    return .failure(id: request.id, code: "apply_failed", message: applyErr)
+                }
             }
             return .success(id: request.id, result: .updated(targets: resolvedIDs, tier: tier))
 
@@ -1407,23 +1446,20 @@ final class MenuBarManager {
             }
 
         case let .expand(includeAll):
-            await expand(includeAlwaysHidden: includeAll)
-            if let statusErr = statusMessage {
-                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            if let applyErr = await expand(includeAlwaysHidden: includeAll) {
+                return .failure(id: request.id, code: "apply_failed", message: applyErr)
             }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
         case .collapse:
-            await collapse()
-            if let statusErr = statusMessage {
-                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            if let applyErr = await collapse() {
+                return .failure(id: request.id, code: "apply_failed", message: applyErr)
             }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
         case let .toggle(includeAll):
-            await toggle(includeAlwaysHidden: includeAll)
-            if let statusErr = statusMessage {
-                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            if let applyErr = await toggle(includeAlwaysHidden: includeAll) {
+                return .failure(id: request.id, code: "apply_failed", message: applyErr)
             }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
@@ -1431,8 +1467,8 @@ final class MenuBarManager {
             return .success(id: request.id, result: .config(config))
 
         case let .setConfig(key, value):
-            if let errorMessage = await applyConfigValue(key: key, value: value) {
-                return .failure(id: request.id, code: "invalid_config", message: errorMessage)
+            if let error = await applyConfigValue(key: key, value: value) {
+                return .failure(id: request.id, code: error.code, message: error.message)
             }
             return .success(id: request.id, result: .config(config))
 
@@ -1446,9 +1482,14 @@ final class MenuBarManager {
                 switch await protectionService.hideAsync() {
                 case let .success(updated):
                     protectionStatus = updated
-                    config.hideProtectionIndicator = true
-                    persistConfig()
-                    if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
+                    if let saveErr = mutateConfig({ $0.hideProtectionIndicator = true }) {
+                        return .failure(id: request.id, code: "persist_failed", message: saveErr)
+                    }
+                    if !isExpanded || !includeAlwaysHidden {
+                        if let applyErr = await applyAllowList() {
+                            return .failure(id: request.id, code: "apply_failed", message: applyErr)
+                        }
+                    }
                     return .success(id: request.id, result: .indicator(updated.toIPCPayload))
                 case let .failure(error):
                     return .failure(id: request.id, code: "indicator_failed", message: error.localizedDescription)
@@ -1457,9 +1498,14 @@ final class MenuBarManager {
                 switch await protectionService.restoreAsync() {
                 case let .success(updated):
                     protectionStatus = updated
-                    config.hideProtectionIndicator = false
-                    persistConfig()
-                    if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
+                    if let saveErr = mutateConfig({ $0.hideProtectionIndicator = false }) {
+                        return .failure(id: request.id, code: "persist_failed", message: saveErr)
+                    }
+                    if !isExpanded || !includeAlwaysHidden {
+                        if let applyErr = await applyAllowList() {
+                            return .failure(id: request.id, code: "apply_failed", message: applyErr)
+                        }
+                    }
                     return .success(id: request.id, result: .indicator(updated.toIPCPayload))
                 case let .failure(error):
                     return .failure(id: request.id, code: "indicator_failed", message: error.localizedDescription)
@@ -1471,7 +1517,7 @@ final class MenuBarManager {
         }
     }
 
-    private func applyConfigValue(key: String, value: String) async -> String? {
+    private func applyConfigValue(key: String, value: String) async -> OperationError? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 
         func parseBool(_ s: String) -> Bool? {
@@ -1482,107 +1528,139 @@ final class MenuBarManager {
             }
         }
 
-        switch key {
-        case "defaultVisibility":
-            guard let tier = VisibilityTier(rawValue: trimmed) else {
-                return "Invalid defaultVisibility '\(value)'. Expected visible, hidden, or always-hidden."
-            }
-            config.defaultVisibility = tier
-            if let err = persistConfig() { return err }
-            rebuildKnownApps()
-            if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
-            return statusMessage
+        guard let configKey = BarXConfigKey(rawValue: key) else {
+            return OperationError(code: "invalid_config", message: "Unknown config key '\(key)'.")
+        }
 
-        case "hiddenSystemItems":
+        switch configKey {
+        case .defaultVisibility:
+            guard let tier = VisibilityTier(rawValue: trimmed) else {
+                return OperationError(code: "invalid_config", message: "Invalid defaultVisibility '\(value)'. Expected visible, hidden, or always-hidden.")
+            }
+            if let err = mutateConfig({ $0.defaultVisibility = tier }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            rebuildKnownApps()
+            if !isExpanded || !includeAlwaysHidden {
+                if let applyErr = await applyAllowList() {
+                    return OperationError(code: "apply_failed", message: applyErr)
+                }
+            }
+            return nil
+
+        case .hiddenSystemItems:
             if trimmed.isEmpty {
-                config.hiddenSystemItems = []
-                if let err = persistConfig() { return err }
-                if hidingBackend == .assessmentMode && (!isExpanded || !includeAlwaysHidden) { await applyAllowList() }
+                if let err = mutateConfig({ $0.hiddenSystemItems = [] }) {
+                    return OperationError(code: "persist_failed", message: err)
+                }
+                if hidingBackend == .assessmentMode && (!isExpanded || !includeAlwaysHidden) {
+                    if let applyErr = await applyAllowList() {
+                        return OperationError(code: "apply_failed", message: applyErr)
+                    }
+                }
                 return nil
             }
             guard hidingBackend == .assessmentMode else {
-                return "hiddenSystemItems is only supported on the macOS 27.0-27.3 assessment-mode backend."
+                return OperationError(code: "invalid_config", message: "hiddenSystemItems is only supported on the macOS 27.0-27.3 assessment-mode backend.")
             }
             var ids = Set<Int>()
             for part in trimmed.split(separator: ",") {
                 guard let id = Int(part.trimmingCharacters(in: .whitespaces)) else {
-                    return "Invalid system item ID '\(part)'. Expected comma-separated integers."
+                    return OperationError(code: "invalid_config", message: "Invalid system item ID '\(part)'. Expected comma-separated integers.")
                 }
                 ids.insert(id)
             }
-            config.hiddenSystemItems = ids
-            if let err = persistConfig() { return err }
-            if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
-            return statusMessage
+            if let err = mutateConfig({ $0.hiddenSystemItems = ids }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            if !isExpanded || !includeAlwaysHidden {
+                if let applyErr = await applyAllowList() {
+                    return OperationError(code: "apply_failed", message: applyErr)
+                }
+            }
+            return nil
 
-        case "revealMode":
+        case .revealMode:
             guard let mode = RevealMode(rawValue: trimmed) else {
-                return "Invalid revealMode '\(value)'. Expected floating-bar or inline-expand."
+                return OperationError(code: "invalid_config", message: "Invalid revealMode '\(value)'. Expected floating-bar or inline-expand.")
             }
-            config.revealMode = mode
-            return persistConfig()
+            if let err = mutateConfig({ $0.revealMode = mode }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            return nil
 
-        case "autoRehideSeconds":
+        case .autoRehideSeconds:
             guard let seconds = Double(trimmed), seconds >= 0, seconds <= 300 else {
-                return "Invalid autoRehideSeconds '\(value)'. Expected a number between 0 and 300."
+                return OperationError(code: "invalid_config", message: "Invalid autoRehideSeconds '\(value)'. Expected a number between 0 and 300.")
             }
-            config.autoRehideSeconds = seconds
-            return persistConfig()
+            if let err = mutateConfig({ $0.autoRehideSeconds = seconds }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            return nil
 
-        case "hoverToReveal":
+        case .hoverToReveal:
             guard let flag = parseBool(trimmed) else {
-                return "Invalid hoverToReveal '\(value)'. Expected true or false."
+                return OperationError(code: "invalid_config", message: "Invalid hoverToReveal '\(value)'. Expected true or false.")
             }
-            config.hoverToReveal = flag
-            return persistConfig()
+            if let err = mutateConfig({ $0.hoverToReveal = flag }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            return nil
 
-        case "clockZoneFixEnabled":
+        case .clockZoneFixEnabled:
             guard let flag = parseBool(trimmed) else {
-                return "Invalid clockZoneFixEnabled '\(value)'. Expected true or false."
+                return OperationError(code: "invalid_config", message: "Invalid clockZoneFixEnabled '\(value)'. Expected true or false.")
             }
-            config.clockZoneFixEnabled = flag
+            if let err = mutateConfig({ $0.clockZoneFixEnabled = flag }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
             setupClockZoneMonitor()
-            return persistConfig()
+            return nil
 
-        case "clockZoneWidth":
+        case .clockZoneWidth:
             guard let width = Double(trimmed), width >= 140, width <= 360 else {
-                return "Invalid clockZoneWidth '\(value)'. Expected a number between 140 and 360."
+                return OperationError(code: "invalid_config", message: "Invalid clockZoneWidth '\(value)'. Expected a number between 140 and 360.")
             }
-            config.clockZoneWidth = width
+            if let err = mutateConfig({ $0.clockZoneWidth = width }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
             clockZoneMonitor?.updateConfiguredWidth(width)
-            return persistConfig()
+            return nil
 
-        case "hideProtectionIndicator":
+        case .hideProtectionIndicator:
             guard let flag = parseBool(trimmed) else {
-                return "Invalid hideProtectionIndicator '\(value)'. Expected true or false."
+                return OperationError(code: "invalid_config", message: "Invalid hideProtectionIndicator '\(value)'. Expected true or false.")
             }
             return await applyProtectionIndicatorChange(hidden: flag, navigateOnDenied: false)
 
-        case "ipcEnabled":
+        case .ipcEnabled:
             guard let flag = parseBool(trimmed) else {
-                return "Invalid ipcEnabled '\(value)'. Expected true or false."
+                return OperationError(code: "invalid_config", message: "Invalid ipcEnabled '\(value)'. Expected true or false.")
             }
-            config.ipcEnabled = flag
-            let err = persistConfig()
+            if let err = mutateConfig({ $0.ipcEnabled = flag }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
             syncIPCServer()
-            return err
+            return nil
 
-        case "iconStyle":
+        case .iconStyle:
             guard let style = StatusIconStyle(rawValue: trimmed) else {
-                return "Invalid iconStyle '\(value)'. Expected ellipsis, chevron, dots, or slider."
+                return OperationError(code: "invalid_config", message: "Invalid iconStyle '\(value)'. Expected ellipsis, chevron, dots, or slider.")
             }
-            config.iconStyle = style
-            return persistConfig()
-
-        default:
-            return "Unknown config key '\(key)'."
+            if let err = mutateConfig({ $0.iconStyle = style }) {
+                return OperationError(code: "persist_failed", message: err)
+            }
+            return nil
         }
     }
 
     @discardableResult
-    private func persistConfig() -> String? {
+    private func mutateConfig(_ transform: (inout BarXConfig) -> Void) -> String? {
+        var next = config
+        transform(&next)
         do {
-            try configStore.save(config)
+            try configStore.save(next)
+            config = next
             return nil
         } catch {
             log.error("Failed to save config: \(error.localizedDescription, privacy: .public)")

@@ -113,22 +113,34 @@ silently lose icons.
 2026-12-21
 
 **Decision.** Hide the macOS 27.3/27.4 Accessibility "System & App Protection Override" Live Activity
-pill and `AXVisualSupportAgent` fallback icon via two user-initiated paths: a standalone script
-(`scripts/hide-ax-indicator.sh`) with backup/restore and dry-run modes, and an optional in-app toggle
-(`hideProtectionIndicator`, off by default).
+pill (and the `AXVisualSupportAgent` fallback icon where the OS permits) via two user-initiated
+paths: a standalone script (`scripts/hide-ax-indicator.sh`) with backup/restore and dry-run modes,
+and an optional in-app toggle (`hideProtectionIndicator`, off by default). Detect macOS 27.4+
+entitlement enforcement dynamically at runtime rather than hardcoding an OS version check.
 
 **Why.** Older beta workarounds (`AX_TRANSPARENCY_INDICATOR` and `com.apple.liveactivitiesd
 AppAuthorizationRecords`) stopped working in macOS 27.3 release. Updating
 `APIUsageLiveActivityHiddenClients` (via `_AXAPIUsageSetLiveActivityHiddenForClient` with `defaults`
-fallback and Darwin notification) plus setting `AXVisualSupportAgent` `NSStatusItem VisibleCC Item-0`
-and `isAllowed = false` works rootless on macOS 27.3 and 27.4 without sudo or SIP changes.
+fallback and Darwin notification) hides the wide blue Live Activity pill rootless on both macOS
+27.3 and 27.4 without sudo or SIP changes. On macOS 27.3, setting `AXVisualSupportAgent`
+`NSStatusItem VisibleCC Item-0` and Control Center `trackedApplications` `isAllowed = false` also
+hides the fallback white icon. On macOS 27.4, Apple added `com.apple.private.menubar.allow` and
+`com.apple.private.menubar.disable-user-hiding` to `AXVisualSupportAgent.app` (causing `MenuBarAgent`
+to bypass `trackedApplications`) and updated `XVSDisplayInUseMenuExtraItem` to force `setVisible(true)`
+even when AppKit restores `Item-0` as hidden. Both tools therefore probe `AXVisualSupportAgent.app`
+entitlements (`SecCodeCopySigningInformation` in Swift, `codesign -d --entitlements :-` in the
+script), report `fallbackIconLockedByOS: true`, and skip no-op Control Center and `VisibleCC` writes
+on 27.4+ while still restoring any pre-existing backups that recorded them.
 
 **Trade-offs.**
 
 * Modifies undocumented macOS preference keys and calls a private `libAccessibility.dylib` symbol.
 * Hiding is opt-in so users keep the OS transparency indicator unless they choose to suppress it.
-* Both paths back up or restore original values and refuse to overwrite malformed
-  `trackedApplications` data.
+* On macOS 27.4+, the smaller monochrome white `AXVisualSupportAgent` fallback icon remains visible
+  unless SIP is disabled or a `com.apple.rootless.critical` system daemon is interfered with, which
+  BarX refuses to do.
+* Both paths share `~/.config/hide-ax-indicator/backup.json` (older `BarX.app` `UserDefaults` backups
+  migrate once on read) and refuse to overwrite malformed `trackedApplications` data.
 
 **Rejected.** Enabling indicator hiding automatically on launch. Changing system transparency UI
 should require explicit user intent.

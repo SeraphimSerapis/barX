@@ -411,13 +411,19 @@ private struct MenuBarSettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle(
-                    "Hide Protection Override indicator",
+                    manager.protectionStatus.fallbackIconLockedByOS
+                        ? "Compact Protection Override indicator"
+                        : "Hide Protection Override indicator",
                     isOn: Binding(
                         get: { manager.config.hideProtectionIndicator },
                         set: { hidden in manager.setProtectionIndicatorHidden(hidden) }
                     )
                 )
-                Text("Hides the macOS 27.3+ blue accessibility pill and AXVisualSupportAgent icon. Originals are backed up automatically.")
+                Text(
+                    manager.protectionStatus.fallbackIconLockedByOS
+                        ? "Replaces the wide blue Live Activity pill with the smaller macOS status icon. macOS 27.4+ requires the remaining icon."
+                        : "Hides the macOS 27.3 blue accessibility pill and AXVisualSupportAgent fallback icon. Originals are backed up automatically."
+                )
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -486,7 +492,9 @@ private struct IndicatorSettingsPane: View {
 
             Section("Protection Override Indicator") {
                 Toggle(
-                    "Hide Protection Override indicator",
+                    status.fallbackIconLockedByOS
+                        ? "Compact Protection Override indicator"
+                        : "Hide Protection Override indicator",
                     isOn: Binding(
                         get: { manager.config.hideProtectionIndicator },
                         set: { value in
@@ -495,6 +503,13 @@ private struct IndicatorSettingsPane: View {
                         }
                     )
                 )
+
+                if status.fallbackIconLockedByOS {
+                    Text("Replaces the wide blue Live Activity pill with the smaller monochrome macOS status icon. Apple added com.apple.private.menubar.allow and disable-user-hiding to AXVisualSupportAgent in macOS 27.4, so the remaining icon cannot be hidden rootless.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 HStack {
                     Button("Refresh Status") {
@@ -526,10 +541,14 @@ private struct IndicatorSettingsPane: View {
                 LabeledContent("macOS version", value: status.macOSVersion)
                 LabeledContent("Private Live Activity API", value: status.apiAvailable ? "Available" : "Unavailable")
                 LabeledContent("Blue Live Activity pill", value: status.liveActivityHidden ? "Hidden" : "Visible / default")
-                LabeledContent(
-                    "AXVisualSupportAgent icon",
-                    value: status.axVisualIconAllowed.map { $0 ? "Visible" : "Hidden" } ?? "Unknown"
-                )
+                LabeledContent("AXVisualSupportAgent icon") {
+                    if status.fallbackIconLockedByOS {
+                        Text("Enforced by macOS (cannot hide rootless)")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text(status.axVisualIconAllowed.map { $0 ? "Visible" : "Hidden" } ?? "Unknown")
+                    }
+                }
                 LabeledContent("Control Center plist", value: status.controlCenterReadable ? "Readable" : "Needs access")
                 LabeledContent("Universal Access plist") {
                     Text(
@@ -539,12 +558,11 @@ private struct IndicatorSettingsPane: View {
                     )
                     .foregroundStyle(status.universalAccessWritable ? Color.green : Color.orange)
                 }
-                if manager.protectionService.hasExternalScriptBackup {
-                    Text("A separate backup from scripts/hide-ax-indicator.sh exists at ~/.config/hide-ax-indicator/backup.json. Restore it with './scripts/hide-ax-indicator.sh restore' if you hid the indicator via the script.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                LabeledContent("Backup", value: status.hasBackup ? "Saved (~/.config/hide-ax-indicator/backup.json)" : "None")
+                Text("BarX and scripts/hide-ax-indicator.sh share this backup file, so hiding with one tool and restoring with the other works seamlessly.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 if !status.activeClients.isEmpty {
                     LabeledContent("Detected clients (\(status.activeClients.count))") {
                         Text(status.activeClients.map(\.displayName).joined(separator: ", "))
@@ -747,7 +765,10 @@ private struct GeneralSettingsPane: View {
             }
 
             Section("About") {
-                LabeledContent("Version", value: manager.appVersion)
+                LabeledContent("Version") {
+                    Text(manager.appBuildVersion)
+                        .textSelection(.enabled)
+                }
                 LabeledContent("Bundle ID", value: Bundle.main.bundleIdentifier ?? "dev.messerschmidt.barx")
             }
         }

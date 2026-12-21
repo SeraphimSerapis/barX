@@ -32,6 +32,17 @@ chmod +x "$app/Contents/MacOS/BarX" "$app/Contents/Helpers/barx"
 cp Resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp Resources/Info.plist "$app/Contents/Info.plist"
 
+git_commit="$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")"
+if [[ "$git_commit" != "unknown" && -n "$(git status --porcelain 2>/dev/null || true)" ]]; then
+    git_commit="${git_commit}-dirty"
+fi
+build_date="$(date -u '+%Y-%m-%d %H:%MZ')"
+bundle_build="$(git rev-list --count HEAD 2>/dev/null || echo "2")"
+plutil -replace CFBundleVersion -string "$bundle_build" "$app/Contents/Info.plist"
+plutil -replace BarXGitCommit -string "$git_commit" "$app/Contents/Info.plist"
+plutil -replace BarXBuildDate -string "$build_date" "$app/Contents/Info.plist"
+short_version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || echo "0.2.0")"
+
 identity="${CODESIGN_IDENTITY:-}"
 if [[ -z "$identity" ]]; then
     identity="$(security find-identity -v -p codesigning 2>/dev/null \
@@ -74,4 +85,4 @@ else
     identity_label="custom identity"
 fi
 
-echo "Built $app (signed with: $identity_label)"
+echo "Built $app ($short_version, $git_commit, signed with: $identity_label)"

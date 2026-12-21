@@ -126,7 +126,7 @@ Result `type` values and payload fields:
 | `revealed` | `target` |
 | `state` | `isExpanded`, `includeAlwaysHidden` |
 | `config` | `config`: `BarXConfig` JSON |
-| `indicator` | `indicator`: `available`, `hideEnabled`, `activeClients[]` (`id`, `displayName`, optional `bundlePath`), optional `message` |
+| `indicator` | `indicator`: `available`, `hideEnabled`, `activeClients[]` (`id`, `displayName`, optional `bundlePath`), optional `message`, optional `liveActivityHidden`, optional `fallbackIconLockedByOS` |
 | `schema` | `schema`: `schemaVersion`, `socketEnvVar`, `defaultSocketPath`, `commands[]`, `configKeys[]`, `exitCodes` |
 
 Errors return `ok: false` with `error: { "code": "...", "message": "..." }`.

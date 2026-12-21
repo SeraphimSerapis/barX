@@ -208,7 +208,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(showAll)
 
         menu.addItem(.separator())
-        let indicatorItem = makeItem("Hide Protection Override Indicator", action: #selector(toggleProtectionIndicator))
+        let indicatorTitle = manager.protectionStatus.fallbackIconLockedByOS
+            ? "Compact Protection Override Indicator"
+            : "Hide Protection Override Indicator"
+        let indicatorItem = makeItem(indicatorTitle, action: #selector(toggleProtectionIndicator))
         indicatorItem.state = manager.config.hideProtectionIndicator ? .on : .off
         indicatorItem.isEnabled = manager.protectionStatus.apiAvailable || manager.protectionStatus.controlCenterReadable
         menu.addItem(indicatorItem)
@@ -216,6 +219,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(makeItem("Settings...", action: #selector(showSettings), key: ","))
         menu.addItem(.separator())
+        let versionItem = makeItem("BarX \(manager.appBuildVersion)", action: #selector(noop))
+        versionItem.isEnabled = false
+        menu.addItem(versionItem)
         menu.addItem(makeItem("Quit BarX", action: #selector(quit), key: "q"))
     }
 

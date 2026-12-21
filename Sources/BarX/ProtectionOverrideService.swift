@@ -3,6 +3,8 @@ import BarXCore
 import CoreFoundation
 import Darwin
 import Foundation
+import os
+import Security
 
 struct ProtectionOverrideStatus: Sendable, Equatable {
     var macOSVersion: String
@@ -13,16 +15,19 @@ struct ProtectionOverrideStatus: Sendable, Equatable {
     var liveActivityHidden: Bool
     var liveActivityHiddenByClient: [String: Bool]
     var axVisualIconAllowed: Bool?
+    var fallbackIconLockedByOS: Bool
     var activeClients: [ProtectionClientInfo]
     var hasBackup: Bool
     var message: String?
 
     var toIPCPayload: IPCIndicatorPayload {
         IPCIndicatorPayload(
-            available: apiAvailable || controlCenterReadable,
-            hideEnabled: liveActivityHidden && (axVisualIconAllowed == false),
+            available: apiAvailable || (!fallbackIconLockedByOS && controlCenterReadable),
+            hideEnabled: fallbackIconLockedByOS ? liveActivityHidden : (liveActivityHidden && axVisualIconAllowed == false),
             activeClients: activeClients,
-            message: message
+            message: message,
+            liveActivityHidden: liveActivityHidden,
+            fallbackIconLockedByOS: fallbackIconLockedByOS
         )
     }
 }
@@ -101,17 +106,6 @@ final class ProtectionOverrideService {
         }
     }
 
-    private struct BackupRecord: Codable {
-        var liveActivityHiddenByClient: [String: Bool]
-        var axVisualHadEntry: Bool?
-        var axVisualIsAllowed: Bool?
-        var axVisualCurrentHostHadVisibleCC: Bool?
-        var axVisualCurrentHostVisibleCC: Bool?
-        var axVisualAnyHostHadVisibleCC: Bool?
-        var axVisualAnyHostVisibleCC: Bool?
-        var savedAt: Date
-    }
-
     nonisolated static let uaDomain = "com.apple.universalaccess"
     nonisolated static let uaDisplayKey = "DisplayInUseState"
     nonisolated static let uaHiddenKey = "APIUsageLiveActivityHiddenClients"
@@ -119,7 +113,36 @@ final class ProtectionOverrideService {
     nonisolated static let ccTrackedKey = "trackedApplications"
     nonisolated static let liveActivityNotify = "com.apple.accessibility.api-usage.live-activity-hidden-clients.changed"
 
-    private static let backupKey = "protectionOverride.backup"
+    nonisolated static let axVisualSupportAgentAppURL = URL(
+        fileURLWithPath: "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/AXVisualSupportAgent.app"
+    )
+
+    /// Returns true on macOS 27.4+ where AXVisualSupportAgent holds private entitlements
+    /// that bypass Control Center's trackedApplications allow-list and prevent rootless hiding.
+    nonisolated static let isAXVisualFallbackLockedByOS: Bool = {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(axVisualSupportAgentAppURL as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode
+        else {
+            return false
+        }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        else {
+            return false
+        }
+        return (entitlements["com.apple.private.menubar.allow"] as? Bool == true)
+            || (entitlements["com.apple.private.menubar.disable-user-hiding"] as? Bool == true)
+    }()
+
+    private static let legacyBackupKey = "protectionOverride.backup"
+    private let backupStore: IndicatorBackupStore
+
+    init(backupStore: IndicatorBackupStore = IndicatorBackupStore()) {
+        self.backupStore = backupStore
+    }
 
     static var ccDomainPath: String {
         FileManager.default.homeDirectoryForCurrentUser
@@ -137,15 +160,12 @@ final class ProtectionOverrideService {
             .appendingPathComponent("Library/Preferences/com.apple.universalaccess.plist")
     }
 
-    var hasBackup: Bool {
-        loadBackup() != nil
+    var backupPath: String {
+        backupStore.fileURL.path
     }
 
-    var hasExternalScriptBackup: Bool {
-        let path = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".config/hide-ax-indicator/backup.json")
-            .path
-        return FileManager.default.fileExists(atPath: path)
+    var hasBackup: Bool {
+        loadBackup() != nil
     }
 
     var hasControlCenterAccess: Bool {
@@ -275,6 +295,11 @@ final class ProtectionOverrideService {
         return true
     }
 
+    /// Returns a fast initial status without spawning `defaults` on the main actor.
+    func initialPlaceholderStatus() -> ProtectionOverrideStatus {
+        buildStatus(persistedResult: .keyAbsent)
+    }
+
     /// Reads current read-only indicator status without mutating preferences.
     func status() -> ProtectionOverrideStatus {
         buildStatus(persistedResult: Self.readPersistedHiddenClientsViaDefaults())
@@ -331,17 +356,25 @@ final class ProtectionOverrideService {
             ? clients.allSatisfy { hiddenClientsSet.contains($0.id) }
             : !hiddenClientsSet.isEmpty
 
+        let fallbackLocked = Self.isAXVisualFallbackLockedByOS
         var notes: [String] = []
         if !apiAvailable {
             notes.append("Private Live Activity API unavailable on macOS \(macOSVersionString).")
         }
-        if !ccReadable {
+        if !fallbackLocked && !ccReadable {
             notes.append("Control Center plist not readable yet.")
         }
         if !uaReadable {
             notes.append("Universal Access plist not readable yet.")
         } else if !uaWritable {
             notes.append("Universal Access preferences appear read-only for BarX; grant write access or Full Disk Access to hide the blue pill.")
+        }
+        if fallbackLocked {
+            if liveHidden {
+                notes.append("Blue Live Activity pill is hidden. macOS 27.4+ enforces the monochrome AXVisualSupportAgent fallback icon (com.apple.private.menubar.allow) and does not allow hiding it rootless.")
+            } else {
+                notes.append("On macOS 27.4+, hiding removes the blue Live Activity pill, while macOS enforces the smaller white AXVisualSupportAgent fallback icon and cannot hide it rootless.")
+            }
         }
         if let readFailureNote {
             notes.append(readFailureNote)
@@ -356,6 +389,7 @@ final class ProtectionOverrideService {
             liveActivityHidden: liveHidden,
             liveActivityHiddenByClient: hiddenByClient,
             axVisualIconAllowed: axAllowed,
+            fallbackIconLockedByOS: fallbackLocked,
             activeClients: clients,
             hasBackup: hasBackup,
             message: notes.isEmpty ? nil : notes.joined(separator: " ")
@@ -372,8 +406,14 @@ final class ProtectionOverrideService {
         }
 
         let current = buildStatus(persistedResult: initialPersisted)
-        guard current.apiAvailable || current.controlCenterReadable else {
-            return .failure(ProtectionOverrideError.apiUnavailable)
+        if current.fallbackIconLockedByOS {
+            guard current.apiAvailable else {
+                return .failure(ProtectionOverrideError.apiUnavailable)
+            }
+        } else {
+            guard current.apiAvailable || current.controlCenterReadable else {
+                return .failure(ProtectionOverrideError.apiUnavailable)
+            }
         }
 
         var targetIDs = Set(current.activeClients.map(\.id))
@@ -387,45 +427,95 @@ final class ProtectionOverrideService {
             }
         }
 
-        // Save or extend the backup BEFORE any preference mutation.
+        let sortedTargets = targetIDs.sorted()
+        let persistedBeforeRun: [String]
+        let hadHiddenKeyBeforeRun: Bool
+        switch initialPersisted {
+        case let .present(list):
+            persistedBeforeRun = IndicatorBackup.dedupePreservingOrder(list)
+            hadHiddenKeyBeforeRun = true
+        case .keyAbsent:
+            persistedBeforeRun = []
+            hadHiddenKeyBeforeRun = false
+        case let .failed(reason):
+            return .failure(ProtectionOverrideError.writeFailed("Could not read current Universal Access preferences: \(reason)"))
+        }
+        let persistedBeforeSet = Set(persistedBeforeRun)
+
+        // Save or extend the shared backup BEFORE any preference mutation.
         let createdFreshBackup: Bool
         if var existing = loadBackup() {
             createdFreshBackup = false
+            let existingHiddenSet = Set((existing.universalaccess.hidden_clients ?? []).map(ControlCenterAllowlist.normalizeIdentityKey))
+            var added = existing.universalaccess.added_clients ?? []
+            var addedSet = Set(added.map(ControlCenterAllowlist.normalizeIdentityKey))
             var changed = false
-            for id in targetIDs where existing.liveActivityHiddenByClient[id] == nil {
-                existing.liveActivityHiddenByClient[id] = current.liveActivityHiddenByClient[id] ?? false
+            for id in sortedTargets where !existingHiddenSet.contains(id) && !addedSet.contains(id) && !persistedBeforeSet.contains(id) {
+                added.append(id)
+                addedSet.insert(id)
                 changed = true
             }
             if changed {
+                existing.universalaccess.added_clients = added
                 guard saveBackup(existing) else {
                     return .failure(ProtectionOverrideError.writeFailed("Could not persist backup before updating preferences."))
                 }
             }
         } else {
             createdFreshBackup = true
-            var hiddenOriginals: [String: Bool] = [:]
-            for id in targetIDs {
-                hiddenOriginals[id] = current.liveActivityHiddenByClient[id] ?? false
+            let added = sortedTargets.filter { !persistedBeforeSet.contains($0) }
+            let backup: IndicatorBackup
+            if current.fallbackIconLockedByOS {
+                backup = IndicatorBackup(
+                    version: 1,
+                    mode: "live",
+                    universalaccess: .init(
+                        had_hidden_clients: hadHiddenKeyBeforeRun,
+                        hidden_clients: hadHiddenKeyBeforeRun ? persistedBeforeRun : nil,
+                        added_clients: added
+                    ),
+                    axvisual_currenthost: .init(managed: false, had_visible_cc: false, visible_cc: nil),
+                    axvisual_anyhost: .init(managed: false, had_visible_cc: false, visible_cc: nil),
+                    controlcenter: .init(managed: false, had_tracked_applications: false, had_entry: false)
+                )
+            } else {
+                let curHostVal = readAXVisualVisibleCC(host: kCFPreferencesCurrentHost)
+                let anyHostVal = readAXVisualVisibleCC(host: kCFPreferencesAnyHost)
+                backup = IndicatorBackup(
+                    version: 1,
+                    mode: "live",
+                    universalaccess: .init(
+                        had_hidden_clients: hadHiddenKeyBeforeRun,
+                        hidden_clients: hadHiddenKeyBeforeRun ? persistedBeforeRun : nil,
+                        added_clients: added
+                    ),
+                    axvisual_currenthost: .init(
+                        managed: true,
+                        had_visible_cc: curHostVal.exists,
+                        visible_cc: (curHostVal.exists ? curHostVal.value : nil).flatMap(EncodedPlistValue.encodeBool)
+                    ),
+                    axvisual_anyhost: .init(
+                        managed: true,
+                        had_visible_cc: anyHostVal.exists,
+                        visible_cc: (anyHostVal.exists ? anyHostVal.value : nil).flatMap(EncodedPlistValue.encodeBool)
+                    ),
+                    controlcenter: .init(
+                        managed: true,
+                        had_tracked_applications: current.controlCenterReadable,
+                        had_entry: current.axVisualIconAllowed != nil,
+                        entry_index: nil,
+                        entry_is_allowed: current.axVisualIconAllowed,
+                        entry_key: nil,
+                        entry_value: nil
+                    )
+                )
             }
-            let curHostVal = readAXVisualVisibleCC(host: kCFPreferencesCurrentHost)
-            let anyHostVal = readAXVisualVisibleCC(host: kCFPreferencesAnyHost)
-            let backup = BackupRecord(
-                liveActivityHiddenByClient: hiddenOriginals,
-                axVisualHadEntry: current.axVisualIconAllowed != nil,
-                axVisualIsAllowed: current.axVisualIconAllowed,
-                axVisualCurrentHostHadVisibleCC: curHostVal.exists,
-                axVisualCurrentHostVisibleCC: curHostVal.value,
-                axVisualAnyHostHadVisibleCC: anyHostVal.exists,
-                axVisualAnyHostVisibleCC: anyHostVal.value,
-                savedAt: Date()
-            )
             guard saveBackup(backup) else {
                 return .failure(ProtectionOverrideError.writeFailed("Could not persist backup before updating preferences."))
             }
         }
 
         var notes: [String] = []
-        let sortedTargets = targetIDs.sorted()
         let newlyHidPill = !current.liveActivityHidden
 
         if current.apiAvailable {
@@ -477,7 +567,7 @@ final class ProtectionOverrideService {
             }
 
             ProtectionOverrideBridge.postDarwinNotification(Self.liveActivityNotify)
-            if newlyHidPill {
+            if newlyHidPill && !current.fallbackIconLockedByOS {
                 // Let AXVisualSupportAgent dismiss the pill and register its fallback item before Control Center hides it.
                 try? await Task.sleep(for: .milliseconds(150))
             }
@@ -485,48 +575,50 @@ final class ProtectionOverrideService {
             notes.append("Live Activity setter unavailable on this macOS build.")
         }
 
-        // Hide the fallback white AXVisualSupportAgent icon in both currentHost and anyHost scopes.
-        if !writeAXVisualVisibleCC(false, host: kCFPreferencesCurrentHost)
-            || !writeAXVisualVisibleCC(false, host: kCFPreferencesAnyHost) {
-            return .failure(ProtectionOverrideError.writeFailed("Could not update AXVisualSupportAgent menu bar visibility flags."))
-        }
+        if !current.fallbackIconLockedByOS {
+            // Hide the fallback white AXVisualSupportAgent icon in both currentHost and anyHost scopes.
+            if !writeAXVisualVisibleCC(false, host: kCFPreferencesCurrentHost)
+                || !writeAXVisualVisibleCC(false, host: kCFPreferencesAnyHost) {
+                return .failure(ProtectionOverrideError.writeFailed("Could not update AXVisualSupportAgent menu bar visibility flags."))
+            }
 
-        if let trackedData = readControlCenterTrackedData() {
-            let wasAlreadyDisallowed = ControlCenterAllowlist.isBundleAllowed(
-                fromTrackedData: trackedData,
-                bundleID: AllowListPlanner.axVisualSupportAgentBundleID
-            ) == false
-            if wasAlreadyDisallowed && newlyHidPill,
-               let bounced = ControlCenterAllowlist.updatingTrackedData(
-                   trackedData,
-                   bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
-                   isAllowed: true
-               ) {
-                _ = writeControlCenterTrackedData(
-                    bounced,
-                    expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: true]
-                )
-                try? await Task.sleep(for: .milliseconds(400))
+            if let trackedData = readControlCenterTrackedData() {
+                let wasAlreadyDisallowed = ControlCenterAllowlist.isBundleAllowed(
+                    fromTrackedData: trackedData,
+                    bundleID: AllowListPlanner.axVisualSupportAgentBundleID
+                ) == false
+                if wasAlreadyDisallowed && newlyHidPill,
+                   let bounced = ControlCenterAllowlist.updatingTrackedData(
+                       trackedData,
+                       bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
+                       isAllowed: true
+                   ) {
+                    _ = writeControlCenterTrackedData(
+                        bounced,
+                        expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: true]
+                    )
+                    try? await Task.sleep(for: .milliseconds(400))
+                }
+                guard let freshTrackedData = readControlCenterTrackedData(),
+                      let updated = ControlCenterAllowlist.updatingTrackedData(
+                          freshTrackedData,
+                          bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
+                          isAllowed: false
+                      )
+                else {
+                    return .failure(ProtectionOverrideError.malformedTrackedData)
+                }
+                if !writeControlCenterTrackedData(
+                    updated,
+                    expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: false]
+                ) {
+                    return .failure(ProtectionOverrideError.writeFailed("Could not update Control Center trackedApplications."))
+                }
+            } else if !current.apiAvailable {
+                return .failure(ProtectionOverrideError.controlCenterAccessDenied)
+            } else {
+                notes.append("Grant Control Center access in Settings -> Indicator to also hide the AXVisualSupportAgent fallback icon.")
             }
-            guard let freshTrackedData = readControlCenterTrackedData(),
-                  let updated = ControlCenterAllowlist.updatingTrackedData(
-                      freshTrackedData,
-                      bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
-                      isAllowed: false
-                  )
-            else {
-                return .failure(ProtectionOverrideError.malformedTrackedData)
-            }
-            if !writeControlCenterTrackedData(
-                updated,
-                expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: false]
-            ) {
-                return .failure(ProtectionOverrideError.writeFailed("Could not update Control Center trackedApplications."))
-            }
-        } else if !current.apiAvailable {
-            return .failure(ProtectionOverrideError.controlCenterAccessDenied)
-        } else {
-            notes.append("Grant Control Center access in Settings -> Indicator to also hide the AXVisualSupportAgent fallback icon.")
         }
 
         var updatedStatus = await statusAsync()
@@ -547,25 +639,38 @@ final class ProtectionOverrideService {
         var failures: [String] = []
 
         if current.apiAvailable {
-            var shouldBeHidden = Set<String>()
-            var shouldBeVisible = Set<String>()
-            for (clientID, originalHidden) in backup.liveActivityHiddenByClient {
-                if originalHidden {
-                    shouldBeHidden.insert(clientID)
-                } else {
-                    shouldBeVisible.insert(clientID)
-                }
+            let initialRead = await Task.detached(priority: .userInitiated) {
+                Self.readPersistedHiddenClientsViaDefaults()
+            }.value
+            let currentPersisted: [String]
+            switch initialRead {
+            case let .present(list):
+                currentPersisted = list
+            case .keyAbsent:
+                currentPersisted = []
+            case let .failed(reason):
+                return .failure(ProtectionOverrideError.writeFailed("Could not read Universal Access preferences: \(reason)"))
             }
 
+            let plan = IndicatorBackup.computeRestoredClients(
+                currentPersisted: currentPersisted,
+                section: backup.universalaccess
+            )
+            let targetSet = Set(plan.targetIDs)
+            let unhideSet = Set(plan.unhideIDs)
+
             let verification = await withOptionalScopedURLAsync(for: .universalAccess) { () -> PersistedClientsReadResult in
-                for (clientID, originalHidden) in backup.liveActivityHiddenByClient.sorted(by: { $0.key < $1.key }) {
-                    ProtectionOverrideBridge.setLiveActivityHidden(clientID: clientID, hidden: originalHidden)
+                for clientID in plan.unhideIDs {
+                    ProtectionOverrideBridge.setLiveActivityHidden(clientID: clientID, hidden: false)
                 }
-                let currentRead = await Task.detached(priority: .userInitiated) {
+                for clientID in plan.targetIDs {
+                    ProtectionOverrideBridge.setLiveActivityHidden(clientID: clientID, hidden: true)
+                }
+                let afterAPI = await Task.detached(priority: .userInitiated) {
                     Self.readPersistedHiddenClientsViaDefaults()
                 }.value
                 let persisted: [String]
-                switch currentRead {
+                switch afterAPI {
                 case let .present(list):
                     persisted = list
                 case .keyAbsent:
@@ -573,18 +678,17 @@ final class ProtectionOverrideService {
                 case let .failed(reason):
                     return .failed(reason)
                 }
-                let mismatch = backup.liveActivityHiddenByClient.contains { id, originalHidden in
-                    persisted.contains(id) != originalHidden
-                }
+                let persistedSet = Set(persisted)
+                let mismatch = !targetSet.isSubset(of: persistedSet) || !unhideSet.isDisjoint(with: persistedSet)
                 if mismatch {
-                    let desired = persisted.filter { id in
-                        backup.liveActivityHiddenByClient[id] ?? true
-                    } + shouldBeHidden.filter { !persisted.contains($0) }.sorted()
                     _ = await Task.detached(priority: .userInitiated) {
-                        if desired.isEmpty {
-                            return Self.deleteHiddenClientsViaDefaults() || Self.writeHiddenClientsViaDefaults([])
+                        if plan.targetIDs.isEmpty {
+                            if plan.shouldDeleteKeyWhenEmpty {
+                                return Self.deleteHiddenClientsViaDefaults() || Self.writeHiddenClientsViaDefaults([])
+                            }
+                            return Self.writeHiddenClientsViaDefaults([])
                         }
-                        return Self.writeHiddenClientsViaDefaults(desired)
+                        return Self.writeHiddenClientsViaDefaults(plan.targetIDs)
                     }.value
                 }
                 return await Task.detached(priority: .userInitiated) {
@@ -594,13 +698,12 @@ final class ProtectionOverrideService {
 
             switch verification {
             case let .present(persisted):
-                let visibleViolation = shouldBeVisible.contains { persisted.contains($0) }
-                let hiddenViolation = shouldBeHidden.contains { !persisted.contains($0) }
-                if visibleViolation || hiddenViolation {
+                let persistedSet = Set(persisted)
+                if !targetSet.isSubset(of: persistedSet) || !unhideSet.isDisjoint(with: persistedSet) {
                     return .failure(ProtectionOverrideError.universalAccessWriteDenied)
                 }
             case .keyAbsent:
-                if !shouldBeHidden.isEmpty {
+                if !targetSet.isEmpty {
                     return .failure(ProtectionOverrideError.universalAccessWriteDenied)
                 }
             case let .failed(reason):
@@ -612,50 +715,60 @@ final class ProtectionOverrideService {
             failures.append("Live Activity setter unavailable on this macOS build.")
         }
 
-        // Restore AXVisualSupportAgent menu bar visibility flags in both hosts.
-        let curTarget: Bool? = (backup.axVisualCurrentHostHadVisibleCC == true) ? backup.axVisualCurrentHostVisibleCC : nil
-        let anyTarget: Bool? = (backup.axVisualAnyHostHadVisibleCC == true) ? backup.axVisualAnyHostVisibleCC : nil
-        if !writeAXVisualVisibleCC(curTarget, host: kCFPreferencesCurrentHost) {
-            failures.append("Could not restore AXVisualSupportAgent currentHost visibility flag.")
+        // Restore AXVisualSupportAgent menu bar visibility flags only if this backup recorded them.
+        if backup.isAXVisualCurrentHostManaged {
+            let curTarget: Bool? = backup.axvisual_currenthost.had_visible_cc
+                ? backup.axvisual_currenthost.visible_cc?.decodeBool()
+                : nil
+            if !writeAXVisualVisibleCC(curTarget, host: kCFPreferencesCurrentHost) {
+                failures.append("Could not restore AXVisualSupportAgent currentHost visibility flag.")
+            }
         }
-        if !writeAXVisualVisibleCC(anyTarget, host: kCFPreferencesAnyHost) {
-            failures.append("Could not restore AXVisualSupportAgent anyHost visibility flag.")
+        if backup.isAXVisualAnyHostManaged {
+            let anyTarget: Bool? = backup.axvisual_anyhost.had_visible_cc
+                ? backup.axvisual_anyhost.visible_cc?.decodeBool()
+                : nil
+            if !writeAXVisualVisibleCC(anyTarget, host: kCFPreferencesAnyHost) {
+                failures.append("Could not restore AXVisualSupportAgent anyHost visibility flag.")
+            }
         }
 
-        if let trackedData = readControlCenterTrackedData() {
-            if backup.axVisualHadEntry == false {
-                if let updated = ControlCenterAllowlist.removingTrackedEntries(
-                    trackedData,
-                    bundleIDs: [AllowListPlanner.axVisualSupportAgentBundleID]
-                ) {
-                    if !writeControlCenterTrackedData(
-                        updated,
-                        expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: nil]
+        if backup.isControlCenterManaged {
+            if let trackedData = readControlCenterTrackedData() {
+                if !backup.controlcenter.had_entry {
+                    if let updated = ControlCenterAllowlist.removingTrackedEntries(
+                        trackedData,
+                        bundleIDs: [AllowListPlanner.axVisualSupportAgentBundleID]
                     ) {
-                        failures.append("Could not remove BarX-created AXVisualSupportAgent Control Center entry.")
+                        if !writeControlCenterTrackedData(
+                            updated,
+                            expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: nil]
+                        ) {
+                            failures.append("Could not remove BarX-created AXVisualSupportAgent Control Center entry.")
+                        }
+                    } else {
+                        failures.append("Control Center trackedApplications had an unexpected format.")
                     }
                 } else {
-                    failures.append("Control Center trackedApplications had an unexpected format.")
+                    let restoreAllowed = backup.controlcenter.entry_is_allowed ?? true
+                    if let updated = ControlCenterAllowlist.updatingTrackedData(
+                        trackedData,
+                        bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
+                        isAllowed: restoreAllowed
+                    ) {
+                        if !writeControlCenterTrackedData(
+                            updated,
+                            expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: restoreAllowed]
+                        ) {
+                            failures.append("Could not restore Control Center trackedApplications.")
+                        }
+                    } else {
+                        failures.append("Control Center trackedApplications had an unexpected format.")
+                    }
                 }
             } else {
-                let restoreAllowed = backup.axVisualIsAllowed ?? true
-                if let updated = ControlCenterAllowlist.updatingTrackedData(
-                    trackedData,
-                    bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
-                    isAllowed: restoreAllowed
-                ) {
-                    if !writeControlCenterTrackedData(
-                        updated,
-                        expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: restoreAllowed]
-                    ) {
-                        failures.append("Could not restore Control Center trackedApplications.")
-                    }
-                } else {
-                    failures.append("Control Center trackedApplications had an unexpected format.")
-                }
+                failures.append("Grant Control Center access in Settings -> Indicator to restore the AXVisualSupportAgent icon.")
             }
-        } else if backup.axVisualHadEntry != nil {
-            failures.append("Grant Control Center access in Settings -> Indicator to restore the AXVisualSupportAgent icon.")
         }
 
         guard failures.isEmpty else {
@@ -799,30 +912,102 @@ final class ProtectionOverrideService {
         return CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, host)
     }
 
-    nonisolated private static func readPersistedHiddenClientsViaDefaults() -> PersistedClientsReadResult {
+    private struct SubprocessResult: Sendable {
+        let terminationStatus: Int32
+        let stdout: Data
+        let stderr: Data
+        let timedOut: Bool
+        let launchError: String?
+    }
+
+    nonisolated private static func runSubprocess(
+        executablePath: String,
+        arguments: [String],
+        timeoutSeconds: TimeInterval = 5.0
+    ) -> SubprocessResult {
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        proc.arguments = ["export", uaDomain, "-"]
+        proc.executableURL = URL(fileURLWithPath: executablePath)
+        proc.arguments = arguments
+
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        let exited = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in exited.signal() }
+
         do {
             try proc.run()
         } catch {
-            return .failed("Could not launch defaults: \(error.localizedDescription)")
+            return SubprocessResult(
+                terminationStatus: -1,
+                stdout: Data(),
+                stderr: Data(),
+                timedOut: false,
+                launchError: error.localizedDescription
+            )
         }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else {
-            let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return .failed(errText.isEmpty ? "defaults export exited with status \(proc.terminationStatus)" : errText)
+
+        let capturedOut = OSAllocatedUnfairLock(initialState: Data())
+        let capturedErr = OSAllocatedUnfairLock(initialState: Data())
+        let drainGroup = DispatchGroup()
+        let drainQueue = DispatchQueue.global(qos: .utility)
+
+        drainGroup.enter()
+        drainQueue.async {
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            capturedOut.withLock { $0 = data }
+            drainGroup.leave()
         }
-        guard !data.isEmpty else {
+
+        drainGroup.enter()
+        drainQueue.async {
+            let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            capturedErr.withLock { $0 = data }
+            drainGroup.leave()
+        }
+
+        let waitResult = exited.wait(timeout: .now() + timeoutSeconds)
+        if waitResult == .timedOut {
+            proc.terminate()
+            _ = exited.wait(timeout: .now() + 0.2)
+            _ = drainGroup.wait(timeout: .now() + 0.2)
+            return SubprocessResult(
+                terminationStatus: -1,
+                stdout: capturedOut.withLock { $0 },
+                stderr: capturedErr.withLock { $0 },
+                timedOut: true,
+                launchError: nil
+            )
+        }
+
+        _ = drainGroup.wait(timeout: .now() + 1.0)
+        return SubprocessResult(
+            terminationStatus: proc.terminationStatus,
+            stdout: capturedOut.withLock { $0 },
+            stderr: capturedErr.withLock { $0 },
+            timedOut: false,
+            launchError: nil
+        )
+    }
+
+    nonisolated private static func readPersistedHiddenClientsViaDefaults() -> PersistedClientsReadResult {
+        let result = runSubprocess(executablePath: "/usr/bin/defaults", arguments: ["export", uaDomain, "-"])
+        if let launchError = result.launchError {
+            return .failed("Could not launch defaults: \(launchError)")
+        }
+        if result.timedOut {
+            return .failed("defaults export timed out waiting for cfprefsd")
+        }
+        guard result.terminationStatus == 0 else {
+            let errText = String(data: result.stderr, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return .failed(errText.isEmpty ? "defaults export exited with status \(result.terminationStatus)" : errText)
+        }
+        guard !result.stdout.isEmpty else {
             return .keyAbsent
         }
-        guard let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] else {
+        guard let plist = try? PropertyListSerialization.propertyList(from: result.stdout, options: [], format: nil) as? [String: Any] else {
             return .failed("Malformed plist from defaults export")
         }
         guard let rawValue = plist[uaHiddenKey] else {
@@ -836,39 +1021,26 @@ final class ProtectionOverrideService {
 
     @discardableResult
     nonisolated private static func writeHiddenClientsViaDefaults(_ clients: [String]) -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        proc.arguments = ["write", uaDomain, uaHiddenKey, "-array"] + clients
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return false
-        }
-        proc.waitUntilExit()
-        return proc.terminationStatus == 0
+        let result = runSubprocess(
+            executablePath: "/usr/bin/defaults",
+            arguments: ["write", uaDomain, uaHiddenKey, "-array"] + clients
+        )
+        return result.launchError == nil && !result.timedOut && result.terminationStatus == 0
     }
 
     @discardableResult
     nonisolated private static func deleteHiddenClientsViaDefaults() -> Bool {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        proc.arguments = ["delete", uaDomain, uaHiddenKey]
-        let errPipe = Pipe()
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = errPipe
-        do {
-            try proc.run()
-        } catch {
+        let result = runSubprocess(
+            executablePath: "/usr/bin/defaults",
+            arguments: ["delete", uaDomain, uaHiddenKey]
+        )
+        guard result.launchError == nil, !result.timedOut else {
             return false
         }
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        if proc.terminationStatus == 0 {
+        if result.terminationStatus == 0 {
             return true
         }
-        let errText = String(data: errData, encoding: .utf8)?.lowercased() ?? ""
+        let errText = String(data: result.stderr, encoding: .utf8)?.lowercased() ?? ""
         return errText.contains("does not exist")
             || errText.contains("doesn't exist")
             || errText.contains("could not find")
@@ -877,22 +1049,15 @@ final class ProtectionOverrideService {
     }
 
     nonisolated private static func readControlCenterTrackedDataViaDefaults(domainPath: String) -> Data? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
-        proc.arguments = ["export", domainPath, "-"]
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-        let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0,
-              !data.isEmpty,
-              let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+        let result = runSubprocess(
+            executablePath: "/usr/bin/defaults",
+            arguments: ["export", domainPath, "-"]
+        )
+        guard result.launchError == nil,
+              !result.timedOut,
+              result.terminationStatus == 0,
+              !result.stdout.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: result.stdout, options: [], format: nil) as? [String: Any],
               let tracked = plist[ccTrackedKey] as? Data
         else {
             return nil
@@ -974,19 +1139,35 @@ final class ProtectionOverrideService {
         return nil
     }
 
-    private func loadBackup() -> BackupRecord? {
-        guard let data = UserDefaults.standard.data(forKey: Self.backupKey) else { return nil }
-        return try? JSONDecoder().decode(BackupRecord.self, from: data)
+    private func loadBackup() -> IndicatorBackup? {
+        if backupStore.exists {
+            return backupStore.load()
+        }
+        // One-time migration from legacy UserDefaults backup to shared ~/.config/hide-ax-indicator/backup.json.
+        guard let legacyData = UserDefaults.standard.data(forKey: Self.legacyBackupKey),
+              let legacy = try? JSONDecoder().decode(LegacyAppIndicatorBackupRecord.self, from: legacyData)
+        else {
+            return nil
+        }
+        let migrated = legacy.toSharedBackup()
+        if (try? backupStore.save(migrated)) != nil {
+            UserDefaults.standard.removeObject(forKey: Self.legacyBackupKey)
+        }
+        return migrated
     }
 
     @discardableResult
-    private func saveBackup(_ record: BackupRecord) -> Bool {
-        guard let data = try? JSONEncoder().encode(record) else { return false }
-        UserDefaults.standard.set(data, forKey: Self.backupKey)
-        return true
+    private func saveBackup(_ record: IndicatorBackup) -> Bool {
+        do {
+            try backupStore.save(record)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func clearBackup() {
-        UserDefaults.standard.removeObject(forKey: Self.backupKey)
+        backupStore.clear()
+        UserDefaults.standard.removeObject(forKey: Self.legacyBackupKey)
     }
 }

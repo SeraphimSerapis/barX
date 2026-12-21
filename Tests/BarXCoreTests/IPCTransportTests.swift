@@ -215,4 +215,53 @@ struct IPCTransportTests {
         #expect(decoded.needsMenuBarAccess == false)
         #expect(decoded.hidingBackend == .assessmentMode)
     }
+
+    @Test func indicatorPayloadDecodesLegacyAndExtendedFields() throws {
+        let legacyJSON = Data("""
+        {
+          "available": true,
+          "hideEnabled": false,
+          "activeClients": []
+        }
+        """.utf8)
+        let legacy = try JSONDecoder().decode(IPCIndicatorPayload.self, from: legacyJSON)
+        #expect(legacy.available == true)
+        #expect(legacy.hideEnabled == false)
+        #expect(legacy.liveActivityHidden == nil)
+        #expect(legacy.fallbackIconLockedByOS == nil)
+
+        let extendedJSON = Data("""
+        {
+          "available": true,
+          "hideEnabled": true,
+          "activeClients": [],
+          "message": "macOS 27.4+ enforces fallback icon",
+          "liveActivityHidden": true,
+          "fallbackIconLockedByOS": true
+        }
+        """.utf8)
+        let extended = try JSONDecoder().decode(IPCIndicatorPayload.self, from: extendedJSON)
+        #expect(extended.liveActivityHidden == true)
+        #expect(extended.fallbackIconLockedByOS == true)
+        #expect(extended.message == "macOS 27.4+ enforces fallback icon")
+    }
+
+    @Test func schemaConfigKeysMatchConfigKeyRegistry() {
+        let schemaKeys = IPCProtocol.makeSchema().configKeys.map(\.key)
+        let registryKeys = BarXConfigKey.allCases.map(\.rawValue)
+        #expect(schemaKeys == registryKeys)
+        #expect(Set(schemaKeys).count == schemaKeys.count)
+    }
+
+    @Test func barXVersionFormatsBuildMetadata() {
+        #expect(BarXVersion.displayString(version: "0.2.0", commit: nil, buildDate: nil) == "0.2.0")
+        #expect(BarXVersion.displayString(version: "0.2.0", commit: "6fd0faa", buildDate: nil) == "0.2.0 (6fd0faa)")
+        #expect(BarXVersion.displayString(version: "0.2.0", commit: "6fd0faa-dirty", buildDate: "2026-12-21 15:50Z") == "0.2.0 (6fd0faa-dirty, 2026-12-21 15:50Z)")
+        #expect(BarXVersion.bundleDisplayVersion(infoDictionary: [
+            "CFBundleShortVersionString": "0.2.0",
+            "BarXGitCommit": "abc1234",
+            "BarXBuildDate": "2026-12-21 15:50Z",
+        ]) == "0.2.0 (abc1234, 2026-12-21 15:50Z)")
+        #expect(BarXVersion.bundleDisplayVersion(infoDictionary: nil) == BarXVersion.current)
+    }
 }

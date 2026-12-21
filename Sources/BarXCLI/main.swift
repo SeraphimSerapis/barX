@@ -1,7 +1,20 @@
 import BarXCore
 import Foundation
 
-private let cliVersion = "0.2.0"
+private func resolvedCLIVersion() -> String {
+    let executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let infoPlistURL = executableURL
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .appendingPathComponent("Info.plist")
+    if let data = try? Data(contentsOf: infoPlistURL),
+       let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any] {
+        return BarXVersion.bundleDisplayVersion(infoDictionary: plist)
+    }
+    return BarXVersion.current
+}
+
+private let cliVersion = resolvedCLIVersion()
 
 private enum ExitCode {
     static let ok: Int32 = 0
@@ -288,6 +301,12 @@ private func printHumanResult(_ result: IPCResult) {
         print("Protection Override indicator:")
         print("  available:    \(info.available ? "yes" : "no")")
         print("  hide enabled: \(info.hideEnabled ? "yes" : "no")")
+        if let liveHidden = info.liveActivityHidden {
+            print("  blue pill:    \(liveHidden ? "hidden" : "visible")")
+        }
+        if let locked = info.fallbackIconLockedByOS {
+            print("  white icon:   \(locked ? "enforced by macOS 27.4+ (cannot hide rootless)" : (info.hideEnabled ? "hidden" : "visible"))")
+        }
         if let message = info.message, !message.isEmpty {
             print("  note:         \(message)")
         }

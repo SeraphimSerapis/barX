@@ -167,9 +167,13 @@ struct FloatingBarView: View {
                 }
                 .buttonStyle(.plain)
                 .help(
-                    manager.config.hideProtectionIndicator
-                        ? "Protection Override indicator is hidden. Click to restore."
-                        : "Hide Protection Override indicator"
+                    manager.protectionStatus.fallbackIconLockedByOS
+                        ? (manager.config.hideProtectionIndicator
+                            ? "Blue Protection Override pill compacted to white status icon. Click to restore."
+                            : "Compact Protection Override pill to white status icon")
+                        : (manager.config.hideProtectionIndicator
+                            ? "Protection Override indicator is hidden. Click to restore."
+                            : "Hide Protection Override indicator")
                 )
                 .accessibilityLabel("Toggle Protection Override indicator")
             }

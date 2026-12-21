@@ -257,17 +257,23 @@ public struct IPCIndicatorPayload: Codable, Sendable, Equatable {
     public var hideEnabled: Bool
     public var activeClients: [ProtectionClientInfo]
     public var message: String?
+    public var liveActivityHidden: Bool?
+    public var fallbackIconLockedByOS: Bool?
 
     public init(
         available: Bool,
         hideEnabled: Bool,
         activeClients: [ProtectionClientInfo] = [],
-        message: String? = nil
+        message: String? = nil,
+        liveActivityHidden: Bool? = nil,
+        fallbackIconLockedByOS: Bool? = nil
     ) {
         self.available = available
         self.hideEnabled = hideEnabled
         self.activeClients = activeClients
         self.message = message
+        self.liveActivityHidden = liveActivityHidden
+        self.fallbackIconLockedByOS = fallbackIconLockedByOS
     }
 }
 
@@ -463,6 +469,70 @@ public struct IPCResponse: Codable, Sendable, Equatable {
     }
 }
 
+public enum BarXVersion {
+    public static let current = "0.2.0"
+
+    public static func displayString(version: String, commit: String?, buildDate: String?) -> String {
+        let base = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBase = base.isEmpty ? current : base
+        let cleanCommit = commit?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDate = buildDate?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = [cleanCommit, cleanDate].compactMap { value -> String? in
+            guard let value, !value.isEmpty else { return nil }
+            return value
+        }
+        guard !parts.isEmpty else {
+            return resolvedBase
+        }
+        return "\(resolvedBase) (\(parts.joined(separator: ", ")))"
+    }
+
+    public static func bundleDisplayVersion(infoDictionary: [String: Any]?) -> String {
+        let shortVersion = infoDictionary?["CFBundleShortVersionString"] as? String ?? current
+        let commit = infoDictionary?["BarXGitCommit"] as? String
+        let buildDate = infoDictionary?["BarXBuildDate"] as? String
+        return displayString(version: shortVersion, commit: commit, buildDate: buildDate)
+    }
+}
+
+public enum BarXConfigKey: String, CaseIterable, Sendable {
+    case defaultVisibility
+    case hiddenSystemItems
+    case revealMode
+    case autoRehideSeconds
+    case hoverToReveal
+    case clockZoneFixEnabled
+    case clockZoneWidth
+    case hideProtectionIndicator
+    case ipcEnabled
+    case iconStyle
+
+    public var schema: IPCConfigKeySchema {
+        switch self {
+        case .defaultVisibility:
+            return IPCConfigKeySchema(key: rawValue, type: "visible|hidden|always-hidden", defaultValue: "visible", description: "Default tier for apps without an explicit rule.")
+        case .hiddenSystemItems:
+            return IPCConfigKeySchema(key: rawValue, type: "comma-separated ints", defaultValue: "", description: "System item IDs hidden while collapsed (e.g. 2=clock,5=sound,6=wifi,8=controlCenter).")
+        case .revealMode:
+            return IPCConfigKeySchema(key: rawValue, type: "floating-bar|inline-expand", defaultValue: "floating-bar", description: "How hidden items are revealed.")
+        case .autoRehideSeconds:
+            return IPCConfigKeySchema(key: rawValue, type: "double", defaultValue: "5.0", description: "Seconds before auto-collapsing after reveal (0 disables).")
+        case .hoverToReveal:
+            return IPCConfigKeySchema(key: rawValue, type: "bool", defaultValue: "false", description: "Expand when hovering over the BarX icon.")
+        case .clockZoneFixEnabled:
+            return IPCConfigKeySchema(key: rawValue, type: "bool", defaultValue: "true", description: "Temporarily lift allow-list assertion when pointer enters the clock zone.")
+        case .clockZoneWidth:
+            return IPCConfigKeySchema(key: rawValue, type: "double", defaultValue: "220", description: "Width in points from the right edge treated as the clock zone.")
+        case .hideProtectionIndicator:
+            return IPCConfigKeySchema(key: rawValue, type: "bool", defaultValue: "false", description: "Hide the macOS Accessibility Protection Override indicator.")
+        case .ipcEnabled:
+            return IPCConfigKeySchema(key: rawValue, type: "bool", defaultValue: "true", description: "Enable the local Unix-domain IPC socket server.")
+        case .iconStyle:
+            return IPCConfigKeySchema(key: rawValue, type: "ellipsis|chevron|dots|slider", defaultValue: "ellipsis", description: "Status bar icon style for BarX.")
+        }
+    }
+}
+
 public enum IPCProtocol {
     public static let ipcSchemaVersion = 1
     public static let socketEnvVar = "BARX_SOCKET"
@@ -486,18 +556,7 @@ public enum IPCProtocol {
                 IPCCommandSchema(op: "indicator", cli: "barx indicator <status|hide|restore>", description: "Inspect, hide, or restore the macOS Protection Override Live Activity indicator.", params: ["action: status|hide|restore"]),
                 IPCCommandSchema(op: "schema", cli: "barx schema", description: "Return this machine-readable schema (works offline).", params: []),
             ],
-            configKeys: [
-                IPCConfigKeySchema(key: "defaultVisibility", type: "visible|hidden|always-hidden", defaultValue: "visible", description: "Default tier for apps without an explicit rule."),
-                IPCConfigKeySchema(key: "hiddenSystemItems", type: "comma-separated ints", defaultValue: "", description: "System item IDs hidden while collapsed (e.g. 2=clock,5=sound,6=wifi,8=controlCenter)."),
-                IPCConfigKeySchema(key: "revealMode", type: "floating-bar|inline-expand", defaultValue: "floating-bar", description: "How hidden items are revealed."),
-                IPCConfigKeySchema(key: "autoRehideSeconds", type: "double", defaultValue: "5.0", description: "Seconds before auto-collapsing after reveal (0 disables)."),
-                IPCConfigKeySchema(key: "hoverToReveal", type: "bool", defaultValue: "false", description: "Expand when hovering over the BarX icon."),
-                IPCConfigKeySchema(key: "clockZoneFixEnabled", type: "bool", defaultValue: "true", description: "Temporarily lift allow-list assertion when pointer enters the clock zone."),
-                IPCConfigKeySchema(key: "clockZoneWidth", type: "double", defaultValue: "220", description: "Width in points from the right edge treated as the clock zone."),
-                IPCConfigKeySchema(key: "hideProtectionIndicator", type: "bool", defaultValue: "false", description: "Hide the macOS Accessibility Protection Override indicator."),
-                IPCConfigKeySchema(key: "ipcEnabled", type: "bool", defaultValue: "true", description: "Enable the local Unix-domain IPC socket server."),
-                IPCConfigKeySchema(key: "iconStyle", type: "ellipsis|chevron|dots|slider", defaultValue: "ellipsis", description: "Status bar icon style for BarX."),
-            ],
+            configKeys: BarXConfigKey.allCases.map(\.schema),
             exitCodes: [
                 "0": "Success",
                 "1": "Usage error or invalid arguments",
