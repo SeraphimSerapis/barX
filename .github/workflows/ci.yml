@@ -16,3 +16,5 @@ jobs:
         run: swift test
       - name: Run hide-ax-indicator fixture tests
         run: ./scripts/test-hide-ax-indicator.sh
+      - name: Build and verify app bundle
+        run: CONFIGURATION=debug ./scripts/build-app.sh && codesign --verify --deep --strict build/BarX.app

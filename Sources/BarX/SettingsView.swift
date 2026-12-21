@@ -307,6 +307,11 @@ private struct AppTierRow: View {
 
 private struct MenuBarSettingsPane: View {
     let manager: MenuBarManager
+    @State private var draftAutoRehideSeconds: Double?
+
+    private var displayedAutoRehideSeconds: Double {
+        draftAutoRehideSeconds ?? manager.config.autoRehideSeconds
+    }
 
     var body: some View {
         Form {
@@ -326,13 +331,21 @@ private struct MenuBarSettingsPane: View {
                     Text("Auto-rehide delay")
                     Slider(
                         value: Binding(
-                            get: { manager.config.autoRehideSeconds },
-                            set: { value in manager.updateConfig { $0.autoRehideSeconds = value } }
+                            get: { displayedAutoRehideSeconds },
+                            set: { value in draftAutoRehideSeconds = value }
                         ),
                         in: 0...30,
-                        step: 1
+                        step: 1,
+                        onEditingChanged: { editing in
+                            if !editing, let value = draftAutoRehideSeconds {
+                                draftAutoRehideSeconds = nil
+                                if value != manager.config.autoRehideSeconds {
+                                    manager.updateConfig { $0.autoRehideSeconds = value }
+                                }
+                            }
+                        }
                     )
-                    Text(manager.config.autoRehideSeconds == 0 ? "Off" : "\(Int(manager.config.autoRehideSeconds))s")
+                    Text(displayedAutoRehideSeconds == 0 ? "Off" : "\(Int(displayedAutoRehideSeconds))s")
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .frame(width: 36, alignment: .trailing)

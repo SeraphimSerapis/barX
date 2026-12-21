@@ -367,7 +367,20 @@ case let .failure(error):
 // Offline recovery command: restores BarX-managed Control Center entries directly from the ledger.
 if parsed.positionals.first == "restore-menubar" {
     let store = ManagedHiddenLedgerStore()
-    let ledger = store.load()
+    let ledger: Set<String>
+    switch store.loadChecked() {
+    case .missing:
+        ledger = []
+    case let .loaded(ids):
+        ledger = ids
+    case let .corrupt(reason):
+        fail(
+            "Recovery ledger at \(store.url.path) is unreadable or corrupt (\(reason)). Preserving file; inspect it or restore icons in System Settings > Menu Bar.",
+            code: "corrupt_ledger",
+            exitCode: ExitCode.serverError,
+            json: parsed.json
+        )
+    }
     if ledger.isEmpty {
         print("No BarX-managed hidden icons in ledger.")
         exit(ExitCode.ok)

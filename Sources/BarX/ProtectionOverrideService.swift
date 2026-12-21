@@ -168,17 +168,12 @@ final class ProtectionOverrideService {
         loadBackup() != nil
     }
 
-    var hasControlCenterAccess: Bool {
-        guard let data = readControlCenterTrackedData(),
-              ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: data) != nil
-        else {
-            return false
-        }
+    var isControlCenterPlistWritable: Bool {
         let fm = FileManager.default
         let checkPath = fm.fileExists(atPath: Self.ccPlistURL.path)
             ? Self.ccPlistURL.path
             : AccessScope.controlCenter.targetURL.path
-        let directWritable = withScopedURL(for: .controlCenter) { _ in
+        return withScopedURL(for: .controlCenter) { _ in
             let fd = open(checkPath, O_RDWR)
             if fd >= 0 {
                 close(fd)
@@ -193,7 +188,15 @@ final class ProtectionOverrideService {
             }
             return false
         }()
-        return directWritable
+    }
+
+    var hasControlCenterAccess: Bool {
+        guard let data = readControlCenterTrackedData(),
+              ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: data) != nil
+        else {
+            return false
+        }
+        return isControlCenterPlistWritable
     }
 
     var hasUniversalAccessWriteAccess: Bool {
@@ -264,7 +267,7 @@ final class ProtectionOverrideService {
         case .universalAccess:
             panel.canChooseDirectories = false
             panel.canChooseFiles = true
-            panel.directoryURL = scope.targetURL
+            panel.directoryURL = scope.targetURL.deletingLastPathComponent()
             panel.nameFieldStringValue = scope.targetURL.lastPathComponent
         }
 
@@ -298,11 +301,6 @@ final class ProtectionOverrideService {
     /// Returns a fast initial status without spawning `defaults` on the main actor.
     func initialPlaceholderStatus() -> ProtectionOverrideStatus {
         buildStatus(persistedResult: .keyAbsent)
-    }
-
-    /// Reads current read-only indicator status without mutating preferences.
-    func status() -> ProtectionOverrideStatus {
-        buildStatus(persistedResult: Self.readPersistedHiddenClientsViaDefaults())
     }
 
     /// Reads indicator status without blocking the main actor on `defaults export`.
@@ -593,7 +591,7 @@ final class ProtectionOverrideService {
                        bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
                        isAllowed: true
                    ) {
-                    _ = writeControlCenterTrackedData(
+                    _ = await writeControlCenterTrackedDataAsync(
                         bounced,
                         expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: true]
                     )
@@ -608,10 +606,10 @@ final class ProtectionOverrideService {
                 else {
                     return .failure(ProtectionOverrideError.malformedTrackedData)
                 }
-                if !writeControlCenterTrackedData(
+                if !(await writeControlCenterTrackedDataAsync(
                     updated,
                     expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: false]
-                ) {
+                )) {
                     return .failure(ProtectionOverrideError.writeFailed("Could not update Control Center trackedApplications."))
                 }
             } else if !current.apiAvailable {
@@ -740,10 +738,10 @@ final class ProtectionOverrideService {
                         trackedData,
                         bundleIDs: [AllowListPlanner.axVisualSupportAgentBundleID]
                     ) {
-                        if !writeControlCenterTrackedData(
+                        if !(await writeControlCenterTrackedDataAsync(
                             updated,
                             expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: nil]
-                        ) {
+                        )) {
                             failures.append("Could not remove BarX-created AXVisualSupportAgent Control Center entry.")
                         }
                     } else {
@@ -756,10 +754,10 @@ final class ProtectionOverrideService {
                         bundleID: AllowListPlanner.axVisualSupportAgentBundleID,
                         isAllowed: restoreAllowed
                     ) {
-                        if !writeControlCenterTrackedData(
+                        if !(await writeControlCenterTrackedDataAsync(
                             updated,
                             expectedStates: [AllowListPlanner.axVisualSupportAgentBundleID: restoreAllowed]
-                        ) {
+                        )) {
                             failures.append("Could not restore Control Center trackedApplications.")
                         }
                     } else {
@@ -782,7 +780,7 @@ final class ProtectionOverrideService {
 
     // MARK: - Scoped File & CFPreferences Access
 
-    private func withOptionalScopedURLAsync<T>(for scope: AccessScope, _ body: () async -> T) async -> T {
+    private func withOptionalScopedURLAsync<T: Sendable>(for scope: AccessScope, _ body: @MainActor () async -> T) async -> T {
         guard let bookmark = UserDefaults.standard.data(forKey: scope.bookmarkKey) else {
             return await body()
         }
@@ -1065,7 +1063,7 @@ final class ProtectionOverrideService {
         return tracked
     }
 
-    func writeControlCenterTrackedData(_ data: Data, expectedStates: [String: Bool?] = [:]) -> Bool {
+    private func setControlCenterTrackedDataViaCFPreferences(_ data: Data) -> Bool {
         // Write via CFPreferences so cfprefsd stays coherent with Control Center.
         let domain = Self.ccDomainPath as CFString
         let key = Self.ccTrackedKey as CFString
@@ -1080,23 +1078,53 @@ final class ProtectionOverrideService {
             CFPreferencesSetValue(key, data as CFData, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
             wrote = CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
         }
-        guard wrote else {
+        return wrote
+    }
+
+    nonisolated private static func verifyControlCenterTrackedData(
+        _ verified: Data?,
+        expectedStates: [String: Bool?]
+    ) -> Bool {
+        guard let verified,
+              ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: verified) != nil
+        else {
             return false
         }
-        if !expectedStates.isEmpty {
-            guard let verified = Self.readControlCenterTrackedDataViaDefaults(domainPath: Self.ccDomainPath),
-                  ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: verified) != nil
-            else {
+        for (bundleID, expectedAllowed) in expectedStates {
+            let actual = ControlCenterAllowlist.isBundleAllowed(fromTrackedData: verified, bundleID: bundleID)
+            if actual != expectedAllowed {
                 return false
-            }
-            for (bundleID, expectedAllowed) in expectedStates {
-                let actual = ControlCenterAllowlist.isBundleAllowed(fromTrackedData: verified, bundleID: bundleID)
-                if actual != expectedAllowed {
-                    return false
-                }
             }
         }
         return true
+    }
+
+    /// Synchronous Control Center write + fresh `defaults export` verification.
+    /// Intended only for synchronous teardown (`applicationWillTerminate`); interactive callers should use `writeControlCenterTrackedDataAsync`.
+    func writeControlCenterTrackedData(_ data: Data, expectedStates: [String: Bool?] = [:]) -> Bool {
+        guard setControlCenterTrackedDataViaCFPreferences(data) else {
+            return false
+        }
+        if !expectedStates.isEmpty {
+            let verified = Self.readControlCenterTrackedDataViaDefaults(domainPath: Self.ccDomainPath)
+            return Self.verifyControlCenterTrackedData(verified, expectedStates: expectedStates)
+        }
+        return true
+    }
+
+    /// Writes Control Center `trackedApplications` and runs cross-process `defaults export` verification off the main actor.
+    func writeControlCenterTrackedDataAsync(_ data: Data, expectedStates: [String: Bool?] = [:]) async -> Bool {
+        guard setControlCenterTrackedDataViaCFPreferences(data) else {
+            return false
+        }
+        guard !expectedStates.isEmpty else {
+            return true
+        }
+        let domainPath = Self.ccDomainPath
+        let verified = await Task.detached(priority: .userInitiated) {
+            Self.readControlCenterTrackedDataViaDefaults(domainPath: domainPath)
+        }.value
+        return Self.verifyControlCenterTrackedData(verified, expectedStates: expectedStates)
     }
 
     private func readUniversalAccessDictionary() -> [String: Any]? {
@@ -1109,15 +1137,8 @@ final class ProtectionOverrideService {
         if isReadable {
             let domain = Self.uaDomain as CFString
             CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-            var dict: [String: Any] = [:]
             if let display = CFPreferencesCopyValue(Self.uaDisplayKey as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
-                dict[Self.uaDisplayKey] = display
-            }
-            if let hidden = CFPreferencesCopyValue(Self.uaHiddenKey as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
-                dict[Self.uaHiddenKey] = hidden
-            }
-            if !dict.isEmpty {
-                return dict
+                return [Self.uaDisplayKey: display]
             }
         }
 

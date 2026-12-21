@@ -70,6 +70,8 @@ public struct HotKeySpec: Codable, Equatable, Sendable {
 }
 
 public struct BarXConfig: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+
     public var schemaVersion: Int
     public var appRules: [String: VisibilityTier]
     public var defaultVisibility: VisibilityTier
@@ -137,7 +139,8 @@ public struct BarXConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = BarXConfig()
-        self.schemaVersion = (try? container.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? defaults.schemaVersion
+        let decodedVersion = (try? container.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? defaults.schemaVersion
+        self.schemaVersion = max(decodedVersion, Self.currentSchemaVersion)
         if let rules = try? container.decodeIfPresent([String: VisibilityTier].self, forKey: .appRules) {
             self.appRules = rules
         } else if let rawRules = try? container.decodeIfPresent([String: String].self, forKey: .appRules) {
@@ -219,6 +222,12 @@ public final class BarXConfigStore: Sendable {
 /// in Control Center's `trackedApplications`, so expand/quit/crash-recovery never touch
 /// apps the user manually disabled in System Settings.
 public struct ManagedHiddenLedgerStore: Sendable {
+    public enum LoadResult: Sendable, Equatable {
+        case missing
+        case loaded(Set<String>)
+        case corrupt(String)
+    }
+
     public static var defaultURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -233,13 +242,31 @@ public struct ManagedHiddenLedgerStore: Sendable {
         self.url = url
     }
 
+    public func loadChecked() -> LoadResult {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .missing
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return .corrupt(error.localizedDescription)
+        }
+        do {
+            let ids = try JSONDecoder().decode([String].self, from: data)
+            return .loaded(Set(ids))
+        } catch {
+            return .corrupt(error.localizedDescription)
+        }
+    }
+
     public func load() -> Set<String> {
-        guard let data = try? Data(contentsOf: url),
-              let ids = try? JSONDecoder().decode([String].self, from: data)
-        else {
+        switch loadChecked() {
+        case let .loaded(ids):
+            return ids
+        case .missing, .corrupt:
             return []
         }
-        return Set(ids)
     }
 
     public func save(_ bundleIDs: Set<String>) throws {

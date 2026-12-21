@@ -81,7 +81,7 @@ newline-terminated JSON object per response.
 * Env override: `BARX_SOCKET`
 * Request limit: `65536` bytes (64 KB)
 * Response limit: `4194304` bytes (4 MB)
-* Socket read/write timeout: `5` seconds
+* Socket read/write timeout: `5` seconds default (`15` seconds in `barx` CLI for `list`, `reveal`, and `indicator`)
 * Max socket path length: `103` bytes (macOS `sockaddr_un.sun_path` is 104 bytes including NUL)
 
 Request shape:
@@ -149,7 +149,8 @@ Errors return `ok: false` with `error: { "code": "...", "message": "..." }`.
   answers, startup refuses to overwrite the socket. Only stale sockets (`ECONNREFUSED` or `ENOENT`)
   are unlinked.
 * Setting `ipcEnabled` to `false` stops the listener, increments the server generation, shuts down
-  accepted client sockets, and rejects any in-flight request before dispatch.
+  other accepted client sockets, and rejects any in-flight request before dispatch. When disabled
+  over IPC itself, the requesting client still receives its final response before its socket closes.
 * **Same-UID threat model.** Any process running under your macOS user account can connect while IPC
   is enabled and invoke BarX's granted permissions (including toggling menu bar visibility or hiding
   the Protection Override indicator). Disable `ipcEnabled` when you do not need CLI or agent

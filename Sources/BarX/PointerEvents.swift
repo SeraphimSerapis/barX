@@ -35,38 +35,6 @@ enum PointerEvents {
         return false
     }
 
-    /// Performs the Cmd-drag a person would use to rearrange the menu bar.
-    /// Returns false if aborted due to active user input or out-of-bounds coordinates.
-    @discardableResult
-    static func commandDrag(from start: CGPoint, to end: CGPoint) async -> Bool {
-        guard !isUserInterfering(),
-              isPointInMenuBar(start),
-              isPointInMenuBar(end)
-        else { return false }
-
-        return await withCursorRestored {
-            let source = CGEventSource(stateID: .hidSystemState)
-            post(.mouseMoved, at: start, source: source, flags: .maskCommand)
-            await pause(50)
-            post(.leftMouseDown, at: start, source: source, flags: .maskCommand)
-            await pause(150)
-            let steps = 12
-            for step in 1...steps {
-                let progress = CGFloat(step) / CGFloat(steps)
-                let point = CGPoint(
-                    x: start.x + (end.x - start.x) * progress,
-                    y: start.y + (end.y - start.y) * progress
-                )
-                post(.leftMouseDragged, at: point, source: source, flags: .maskCommand)
-                await pause(20)
-            }
-            await pause(100)
-            post(.leftMouseUp, at: end, source: source, flags: .maskCommand)
-            await pause(100)
-            return true
-        }
-    }
-
     @discardableResult
     static func click(at point: CGPoint) async -> Bool {
         guard !isUserInterfering(),

@@ -236,6 +236,7 @@ struct FloatingBarView: View {
     @ViewBuilder
     private var panelBackground: some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             Color.clear
                 .glassEffect(.regular, in: shape)
@@ -249,6 +250,13 @@ struct FloatingBarView: View {
                     shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
                 )
         }
+        #else
+        shape
+            .fill(.ultraThinMaterial)
+            .overlay(
+                shape.strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
+            )
+        #endif
     }
 
     private func clampSelection() {
