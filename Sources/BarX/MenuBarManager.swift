@@ -5,7 +5,7 @@ import Observation
 import OSLog
 
 /// Unified model of a managed application across running GUI apps, live AX menu bar items, and saved rules.
-struct ManagedApp: Identifiable, Sendable {
+struct ManagedApp: Identifiable {
     var id: String { bundleID }
     let bundleID: String
     let appName: String

@@ -780,7 +780,7 @@ final class ProtectionOverrideService {
 
     // MARK: - Scoped File & CFPreferences Access
 
-    private func withOptionalScopedURLAsync<T>(for scope: AccessScope, _ body: () async -> T) async -> T {
+    private func withOptionalScopedURLAsync<T: Sendable>(for scope: AccessScope, _ body: @MainActor () async -> T) async -> T {
         guard let bookmark = UserDefaults.standard.data(forKey: scope.bookmarkKey) else {
             return await body()
         }
