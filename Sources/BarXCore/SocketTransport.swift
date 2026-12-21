@@ -161,12 +161,17 @@ public enum IPCTransport {
 public final class LocalIPCServer: @unchecked Sendable {
     public typealias RequestHandler = @Sendable (IPCRequest) async -> IPCResponse
 
+    private static let maxConcurrentClients = 16
+
     public let socketPath: String
     private let handler: RequestHandler
     private let lock = NSLock()
+    private let clientQueue = DispatchQueue(label: "BarX.IPC.Clients", qos: .userInitiated, attributes: .concurrent)
     private var listeningFD: Int32 = -1
     private var ownsSocketFile = false
     private var isStopping = false
+    private var generation: UInt64 = 0
+    private var activeClientFDs: Set<Int32> = []
     private var acceptThread: Thread?
 
     public init(socketPath: String = IPCTransport.defaultSocketPath, handler: @escaping RequestHandler) {
@@ -181,18 +186,23 @@ public final class LocalIPCServer: @unchecked Sendable {
             return
         }
         isStopping = false
+        generation &+= 1
         lock.unlock()
 
         var (addr, addrLen) = try IPCTransport.makeSockAddr(path: socketPath)
 
-        // Ensure parent directory exists with owner-only permissions.
+        // Ensure parent directory exists; only chmod directories BarX created or its own default App Support dir.
         let parentURL = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
+        let parentExisted = FileManager.default.fileExists(atPath: parentURL.path)
+        let defaultParentPath = URL(fileURLWithPath: IPCTransport.defaultSocketPath).deletingLastPathComponent().path
         try FileManager.default.createDirectory(
             at: parentURL,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
         )
-        _ = chmod(parentURL.path, 0o700)
+        if !parentExisted || parentURL.path == defaultParentPath {
+            _ = chmod(parentURL.path, 0o700)
+        }
 
         // Check existing path: refuse to hijack a live server, only unlink stale sockets.
         var statBuf = stat()
@@ -257,8 +267,10 @@ public final class LocalIPCServer: @unchecked Sendable {
     public func stop() {
         lock.lock()
         isStopping = true
+        generation &+= 1
         let fd = listeningFD
         let shouldUnlink = ownsSocketFile
+        let clientsToClose = activeClientFDs
         listeningFD = -1
         ownsSocketFile = false
         acceptThread = nil
@@ -268,6 +280,9 @@ public final class LocalIPCServer: @unchecked Sendable {
             _ = shutdown(fd, SHUT_RDWR)
             close(fd)
         }
+        for cfd in clientsToClose {
+            _ = shutdown(cfd, SHUT_RDWR)
+        }
         if shouldUnlink {
             _ = unlink(socketPath)
         }
@@ -275,6 +290,19 @@ public final class LocalIPCServer: @unchecked Sendable {
 
     deinit {
         stop()
+    }
+
+    private func isGenerationActive(_ gen: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !isStopping && generation == gen
+    }
+
+    private func finishClientFD(_ fd: Int32) {
+        lock.lock()
+        activeClientFDs.remove(fd)
+        lock.unlock()
+        close(fd)
     }
 
     private func runAcceptLoop(listeningFD: Int32) {
@@ -300,55 +328,104 @@ public final class LocalIPCServer: @unchecked Sendable {
                 continue
             }
 
+            lock.lock()
+            let stopping = isStopping
+            let atCapacity = activeClientFDs.count >= Self.maxConcurrentClients
+            let acceptedGen = generation
+            if !stopping && !atCapacity {
+                activeClientFDs.insert(clientFD)
+            }
+            lock.unlock()
+
+            if stopping || atCapacity {
+                close(clientFD)
+                continue
+            }
+
             let handler = self.handler
-            Task.detached(priority: .userInitiated) {
-                await Self.handleClient(fd: clientFD, handler: handler)
+            clientQueue.async { [weak self] in
+                guard let self else {
+                    close(clientFD)
+                    return
+                }
+                self.handleClientBlocking(fd: clientFD, generation: acceptedGen, handler: handler)
             }
         }
     }
 
-    private static func handleClient(fd: Int32, handler: RequestHandler) async {
-        defer { close(fd) }
-
+    private func handleClientBlocking(fd: Int32, generation: UInt64, handler: @escaping RequestHandler) {
         var euid: uid_t = 0
         var egid: gid_t = 0
         if getpeereid(fd, &euid, &egid) != 0 || euid != geteuid() {
+            finishClientFD(fd)
             return
         }
 
         IPCTransport.configureSocketTimeouts(fd: fd, seconds: IPCTransport.ioTimeoutSeconds)
 
-        let response: IPCResponse
+        let request: IPCRequest
         do {
             let line = try IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxRequestBytes)
             guard !line.isEmpty else {
+                finishClientFD(fd)
                 return
             }
-            let request: IPCRequest
             do {
                 request = try JSONDecoder().decode(IPCRequest.self, from: line)
             } catch {
-                try? writeResponse(.failure(code: "invalid_request", message: error.localizedDescription), to: fd)
+                try? Self.writeResponse(.failure(code: "invalid_request", message: error.localizedDescription), to: fd)
+                finishClientFD(fd)
                 return
             }
-            response = await handler(request)
         } catch let err as IPCTransportError {
             switch err {
             case .payloadTooLarge:
-                try? writeResponse(.failure(code: "payload_too_large", message: err.localizedDescription), to: fd)
+                try? Self.writeResponse(.failure(code: "payload_too_large", message: err.localizedDescription), to: fd)
             default:
                 break
             }
+            finishClientFD(fd)
             return
         } catch {
+            finishClientFD(fd)
             return
         }
 
-        try? writeResponse(response, to: fd)
+        guard isGenerationActive(generation) else {
+            try? Self.writeResponse(.failure(id: request.id, code: "ipc_disabled", message: "BarX IPC server is stopped."), to: fd)
+            finishClientFD(fd)
+            return
+        }
+
+        Task { [weak self] in
+            guard let self else {
+                close(fd)
+                return
+            }
+            defer { self.finishClientFD(fd) }
+            guard self.isGenerationActive(generation) else {
+                try? Self.writeResponse(.failure(id: request.id, code: "ipc_disabled", message: "BarX IPC server is stopped."), to: fd)
+                return
+            }
+            let response = await handler(request)
+            guard self.isGenerationActive(generation) else {
+                return
+            }
+            try? Self.writeResponse(response, to: fd)
+        }
     }
 
     private static func writeResponse(_ response: IPCResponse, to fd: Int32) throws {
         var encoded = try JSONEncoder().encode(response)
+        if encoded.count > IPCTransport.maxResponseBytes {
+            encoded = try JSONEncoder().encode(
+                IPCResponse.failure(
+                    id: response.id,
+                    code: "response_too_large",
+                    message: "Response size \(encoded.count) bytes exceeds limit of \(IPCTransport.maxResponseBytes) bytes"
+                )
+            )
+        }
         encoded.append(0x0A)
         try IPCTransport.writeAll(fd: fd, data: encoded)
     }
@@ -381,10 +458,24 @@ public struct LocalIPCClient: Sendable {
         guard !line.isEmpty else {
             throw IPCTransportError.invalidResponse("Empty response from server")
         }
+        let response: IPCResponse
         do {
-            return try JSONDecoder().decode(IPCResponse.self, from: line)
+            response = try JSONDecoder().decode(IPCResponse.self, from: line)
         } catch {
             throw IPCTransportError.invalidResponse(error.localizedDescription)
         }
+        guard response.schemaVersion == IPCProtocol.ipcSchemaVersion else {
+            throw IPCTransportError.invalidResponse("Unsupported schemaVersion \(response.schemaVersion)")
+        }
+        if let reqID = request.id, let respID = response.id, reqID != respID {
+            throw IPCTransportError.invalidResponse("Mismatched response id")
+        }
+        if response.ok && response.result == nil {
+            throw IPCTransportError.invalidResponse("Missing result for ok response")
+        }
+        if !response.ok && response.error == nil {
+            throw IPCTransportError.invalidResponse("Missing error for failed response")
+        }
+        return response
     }
 }

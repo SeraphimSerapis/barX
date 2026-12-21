@@ -137,4 +137,13 @@ struct PlacementTests {
         #expect(Layout.isPlaced(atLimit, on: .right, of: anchor))
         #expect(!Layout.isPlaced(pastLimit, on: .right, of: anchor))
     }
+
+    @Test func detectsNotchOcclusion() {
+        let bar = CGRect(x: 0, y: 0, width: 1512, height: 38)
+        let notch = CGRect(x: 656, y: 0, width: 200, height: 38)
+        let occluded = CGRect(x: 700, y: 6, width: 24, height: 24)
+        let clear = CGRect(x: 1100, y: 6, width: 24, height: 24)
+        #expect(Layout.isLikelyOffScreenOrNotched(occluded, menuBarBounds: bar, notchRect: notch))
+        #expect(!Layout.isLikelyOffScreenOrNotched(clear, menuBarBounds: bar, notchRect: notch))
+    }
 }

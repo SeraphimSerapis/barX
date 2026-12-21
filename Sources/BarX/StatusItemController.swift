@@ -61,6 +61,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             _ = manager.isFloatingBarVisible
             _ = manager.config.iconStyle
             _ = manager.config.hoverToReveal
+            _ = manager.hiddenApps.count
+            _ = manager.alwaysHiddenApps.count
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.isObserving else { return }
@@ -74,10 +76,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         guard let button = statusItem.button else { return }
         let active = manager.isExpanded || manager.isFloatingBarVisible
         let symbolName = symbolName(for: manager.config.iconStyle, active: active)
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "BarX")
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "BarX")?
+            .withSymbolConfiguration(config)
         image?.isTemplate = true
         button.image = image
-        button.toolTip = "BarX (\(manager.config.toggleHotKey.displayString) to toggle, \(manager.config.searchHotKey.displayString) to search)"
+        let hiddenTotal = manager.hiddenApps.count + manager.alwaysHiddenApps.count
+        let hiddenSuffix = hiddenTotal > 0 ? " (\(hiddenTotal) hidden)" : ""
+        button.toolTip = "BarX\(hiddenSuffix) - \(manager.config.toggleHotKey.displayString) to toggle, \(manager.config.searchHotKey.displayString) to search"
     }
 
     private func symbolName(for style: StatusIconStyle, active: Bool) -> String {
@@ -118,6 +124,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             Task { await manager.expand(includeAlwaysHidden: false) }
         }
     }
+
+    @objc(mouseExited:)
+    func mouseExited(with event: NSEvent) {}
 
     @objc private func handleClick(_ sender: NSStatusBarButton) {
         let now = ProcessInfo.processInfo.systemUptime
@@ -170,7 +179,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         if !manager.isTrusted {
             menu.addItem(makeItem("Grant Accessibility Access...", action: #selector(grantAccess)))
             menu.addItem(.separator())
-        } else if !manager.canHide {
+        } else if manager.needsMenuBarAccess {
+            menu.addItem(makeItem("Allow Menu Bar Access...", action: #selector(allowMenuBarAccess)))
+            menu.addItem(.separator())
+        } else if !manager.effectiveCanHide {
             let note = makeItem("Hiding icons needs macOS 27", action: #selector(noop))
             note.isEnabled = false
             menu.addItem(note)
@@ -185,15 +197,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             manager.isExpanded ? "Collapse Hidden Icons" : "Show Hidden Icons",
             action: #selector(toggleHidden)
         )
-        showHidden.isEnabled = manager.isTrusted && manager.canHide
+        showHidden.isEnabled = manager.isTrusted && manager.effectiveCanHide
         menu.addItem(showHidden)
 
         let showAll = makeItem(
             manager.isExpanded && manager.includeAlwaysHidden ? "Hide Always-Hidden Icons" : "Show All Icons (Including Always Hidden)",
             action: #selector(toggleAll)
         )
-        showAll.isEnabled = manager.isTrusted && manager.canHide
+        showAll.isEnabled = manager.isTrusted && manager.effectiveCanHide
         menu.addItem(showAll)
+
+        menu.addItem(.separator())
+        let indicatorItem = makeItem("Hide Protection Override Indicator", action: #selector(toggleProtectionIndicator))
+        indicatorItem.state = manager.config.hideProtectionIndicator ? .on : .off
+        indicatorItem.isEnabled = manager.protectionStatus.apiAvailable || manager.protectionStatus.controlCenterReadable
+        menu.addItem(indicatorItem)
 
         menu.addItem(.separator())
         menu.addItem(makeItem("Settings...", action: #selector(showSettings), key: ","))
@@ -224,13 +242,28 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func grantAccess() {
-        manager.requestAccessibility()
-        openSettings()
+        manager.openAccessibilitySettings()
+        DispatchQueue.main.async { [weak self] in
+            self?.openSettings()
+        }
+    }
+
+    @objc private func allowMenuBarAccess() {
+        floatingBar.close()
+        _ = manager.requestMenuBarAccess()
+    }
+
+    @objc private func toggleProtectionIndicator() {
+        DispatchQueue.main.async { [weak self] in
+            self?.manager.toggleProtectionIndicator()
+        }
     }
 
     @objc private func showSettings() {
         floatingBar.close()
-        openSettings()
+        DispatchQueue.main.async { [weak self] in
+            self?.openSettings()
+        }
     }
 
     @objc private func quit() {

@@ -23,6 +23,17 @@ if [[ ! -d "$app" ]]; then
     exit 1
 fi
 
+codesign --verify --deep --strict "$app"
+sig_info="$(codesign -dv --verbose=4 "$app" 2>&1)"
+if ! printf '%s\n' "$sig_info" | grep -q 'Authority=Developer ID Application:'; then
+    echo "Error: $app is not signed with a Developer ID Application identity." >&2
+    exit 1
+fi
+if ! printf '%s\n' "$sig_info" | grep -qE 'flags=.*\bruntime\b'; then
+    echo "Error: $app is missing Hardened Runtime (--options runtime)." >&2
+    exit 1
+fi
+
 tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/barx-notarize.XXXXXX")"
 zip="$tmp_dir/BarX.zip"
 cleanup() {

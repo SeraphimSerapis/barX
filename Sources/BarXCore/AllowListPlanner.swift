@@ -51,6 +51,10 @@ public struct AllowListPlan: Sendable, Equatable {
 public enum AllowListPlanner {
     public static let axVisualSupportAgentBundleID = "com.apple.accessibility.AXVisualSupportAgent"
 
+    public static func hasAnyAlwaysHiddenPolicy(config: BarXConfig) -> Bool {
+        config.defaultVisibility == .alwaysHidden || config.appRules.values.contains(.alwaysHidden)
+    }
+
     public static func plan(
         config: BarXConfig,
         runningApps: [RunningAppDescriptor],
@@ -98,13 +102,13 @@ public enum AllowListPlanner {
             }
         }
 
-        let noAlwaysHiddenRules = config.appRules.values.allSatisfy { $0 != .alwaysHidden }
+        let hasAlwaysHidden = hasAnyAlwaysHiddenPolicy(config: config)
         let shouldAssertRestriction: Bool
         if presentation.clockZoneActive {
             shouldAssertRestriction = false
         } else if presentation.isExpanded && presentation.includeAlwaysHidden {
             shouldAssertRestriction = false
-        } else if presentation.isExpanded && noAlwaysHiddenRules && config.hiddenSystemItems.isEmpty {
+        } else if presentation.isExpanded && !hasAlwaysHidden && config.hiddenSystemItems.isEmpty {
             shouldAssertRestriction = false
         } else {
             shouldAssertRestriction = true
@@ -115,5 +119,36 @@ public enum AllowListPlanner {
             allowedSystemItems: allowedSystemItems,
             shouldAssertRestriction: shouldAssertRestriction
         )
+    }
+
+    /// Computes Control Center `trackedApplications` `isAllowed` updates for macOS 27.4+.
+    /// Never takes ownership of or re-enables apps that were already disallowed outside BarX.
+    public static func controlCenterUpdates(
+        desiredHidden: Set<String>,
+        previouslyManagedHidden: Set<String>,
+        currentTrackedDisallowed: Set<String>
+    ) -> (updates: [String: Bool], nextManagedHidden: Set<String>) {
+        var updates: [String: Bool] = [:]
+        var nextManaged = Set<String>()
+
+        for id in desiredHidden {
+            if previouslyManagedHidden.contains(id) {
+                nextManaged.insert(id)
+                if !currentTrackedDisallowed.contains(id) {
+                    updates[id] = false
+                }
+            } else if !currentTrackedDisallowed.contains(id) {
+                nextManaged.insert(id)
+                updates[id] = false
+            }
+        }
+
+        for id in previouslyManagedHidden where !desiredHidden.contains(id) {
+            if currentTrackedDisallowed.contains(id) {
+                updates[id] = true
+            }
+        }
+
+        return (updates, nextManaged)
     }
 }

@@ -27,7 +27,9 @@ final class FloatingBarController {
     private var panel: FloatingPanel?
     private var hostingController: NSHostingController<FloatingBarContainerView>?
     private var outsideClickMonitor: Any?
+    private var localClickMonitor: Any?
     private var escapeKeyMonitor: Any?
+    private var isResizeScheduled = false
 
     var isVisible: Bool {
         panel?.isVisible == true
@@ -101,8 +103,14 @@ final class FloatingBarController {
             onDismiss: { [weak self] in self?.close() },
             onOpenSettings: openSettings,
             onResizeNeeded: { [weak self] in
-                guard let self, let panel = self.panel, panel.isVisible else { return }
-                self.position(panel)
+                guard let self, !self.isResizeScheduled else { return }
+                self.isResizeScheduled = true
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.isResizeScheduled = false
+                    guard let panel = self.panel, panel.isVisible else { return }
+                    self.position(panel)
+                }
             }
         )
         let hosting = NSHostingController(rootView: rootView)
@@ -128,8 +136,8 @@ final class FloatingBarController {
     }
 
     private func position(_ panel: FloatingPanel) {
-        hostingController?.view.layoutSubtreeIfNeeded()
-        let fittedSize = hostingController?.view.fittingSize ?? NSSize(width: 420, height: 112)
+        let fittedSize = hostingController?.sizeThatFits(in: NSSize(width: 680, height: 400))
+            ?? NSSize(width: 420, height: 112)
         let panelWidth = min(max(320, fittedSize.width), 680)
         let panelHeight = max(84, fittedSize.height)
 
@@ -181,6 +189,17 @@ final class FloatingBarController {
                 }
             }
         }
+        localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, let panel = self.panel, panel.isVisible else { return event }
+            let mouse = NSEvent.mouseLocation
+            if !panel.frame.contains(mouse) {
+                if let anchor = self.anchorFrameProvider(), anchor.contains(mouse) {
+                    return event
+                }
+                self.close()
+            }
+            return event
+        }
         escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // Escape
                 self?.close()
@@ -194,6 +213,10 @@ final class FloatingBarController {
         if let monitor = outsideClickMonitor {
             NSEvent.removeMonitor(monitor)
             outsideClickMonitor = nil
+        }
+        if let monitor = localClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            localClickMonitor = nil
         }
         if let monitor = escapeKeyMonitor {
             NSEvent.removeMonitor(monitor)

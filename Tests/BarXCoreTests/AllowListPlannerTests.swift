@@ -182,4 +182,49 @@ struct AllowListPlannerTests {
         #expect(miss == nil)
         #expect(Layout.fuzzyMatchScore(query: "", appName: "Slack", bundleID: "com.tinyspeck.slackmacgap", detail: nil) == 0)
     }
+
+    @Test func controlCenterUpdatesPreserveUserDisabledApps() {
+        let result = AllowListPlanner.controlCenterUpdates(
+            desiredHidden: ["com.example.hideMe", "com.example.userDisabled"],
+            previouslyManagedHidden: [],
+            currentTrackedDisallowed: ["com.example.userDisabled"]
+        )
+        #expect(result.updates == ["com.example.hideMe": false])
+        #expect(result.nextManagedHidden == ["com.example.hideMe"])
+    }
+
+    @Test func controlCenterUpdatesRestoreOnlyManagedApps() {
+        let expanded = AllowListPlanner.controlCenterUpdates(
+            desiredHidden: ["com.example.always"],
+            previouslyManagedHidden: ["com.example.temp", "com.example.always"],
+            currentTrackedDisallowed: ["com.example.temp", "com.example.always", "com.example.userDisabled"]
+        )
+        #expect(expanded.updates == ["com.example.temp": true])
+        #expect(expanded.nextManagedHidden == ["com.example.always"])
+
+        // Crash recovery / quit restores all previously managed apps and leaves userDisabled alone.
+        let recovered = AllowListPlanner.controlCenterUpdates(
+            desiredHidden: [],
+            previouslyManagedHidden: ["com.example.temp", "com.example.always"],
+            currentTrackedDisallowed: ["com.example.temp", "com.example.always", "com.example.userDisabled"]
+        )
+        #expect(recovered.updates == ["com.example.temp": true, "com.example.always": true])
+        #expect(recovered.nextManagedHidden.isEmpty)
+    }
+
+    @Test func defaultAlwaysHiddenKeepsAssertionActiveWhenExpanded() {
+        let config = BarXConfig(appRules: [:], defaultVisibility: .alwaysHidden)
+        let apps = [
+            RunningAppDescriptor(bundleID: "dev.messerschmidt.barx", isApple: false, isGUIApp: true, isOwnApp: true),
+            RunningAppDescriptor(bundleID: "com.example.app", isApple: false, isGUIApp: true, isOwnApp: false),
+        ]
+        let plan = AllowListPlanner.plan(
+            config: config,
+            runningApps: apps,
+            presentation: BarPresentationState(isExpanded: true, includeAlwaysHidden: false)
+        )
+        #expect(AllowListPlanner.hasAnyAlwaysHiddenPolicy(config: config))
+        #expect(plan.shouldAssertRestriction)
+        #expect(!plan.allowedBundleIDs.contains("com.example.app"))
+    }
 }

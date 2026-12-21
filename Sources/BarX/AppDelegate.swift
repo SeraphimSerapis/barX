@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 
 @main
 @MainActor
@@ -7,6 +8,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: StatusItemController?
     private var floatingBar: FloatingBarController?
     private lazy var settings = SettingsWindowController(manager: manager)
+    private var sigtermSource: DispatchSourceSignal?
+    private var sigintSource: DispatchSourceSignal?
 
     static func main() {
         let app = NSApplication.shared
@@ -54,15 +57,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.isPointerInsideFloatingBar = { [weak self] in
             self?.floatingBar?.isPointerInsidePanel() == true
         }
+        manager.onNeedsIndicatorAccess = { [weak self] in
+            self?.settings.show(section: .indicator)
+        }
 
-        if !manager.isTrusted || !AppLocationCheck.isInApplications {
+        if !manager.isTrusted || manager.needsMenuBarAccess || !AppLocationCheck.isInApplications {
             settings.show()
         }
 
         Task { await manager.start() }
+        installSignalHandlers()
+    }
+
+    private func installSignalHandlers() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+
+        let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        term.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        term.resume()
+        sigtermSource = term
+
+        let intr = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intr.setEventHandler {
+            NSApp.terminate(nil)
+        }
+        intr.resume()
+        sigintSource = intr
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        sigtermSource?.cancel()
+        sigtermSource = nil
+        sigintSource?.cancel()
+        sigintSource = nil
         statusItem?.stop()
         floatingBar?.close()
         manager.shutdown()

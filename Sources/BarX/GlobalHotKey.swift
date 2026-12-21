@@ -13,11 +13,14 @@ final class GlobalHotKey {
     private static let signature: OSType = 0x4241_5258 // 'BARX'
     private static var activeHandlers: [ObjectIdentifier: @MainActor (Action) -> Void] = [:]
     private static var installedEventHandler: EventHandlerRef?
+    private static var handlerInstalled = false
     private static var nextTokenID: UInt32 = 1
 
     private let tokenID: UInt32
     private var toggleRef: EventHotKeyRef?
     private var searchRef: EventHotKeyRef?
+    private(set) var toggleRegistered = false
+    private(set) var searchRegistered = false
     nonisolated(unsafe) private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
     private let onAction: @MainActor (Action) -> Void
 
@@ -48,6 +51,7 @@ final class GlobalHotKey {
     }
 
     private func register(spec: HotKeySpec, action: Action, slotOffset: UInt32) {
+        guard Self.handlerInstalled else { return }
         let hotKeyNumericID = tokenID &* 10 &+ slotOffset
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: hotKeyNumericID)
         var ref: EventHotKeyRef?
@@ -63,8 +67,12 @@ final class GlobalHotKey {
         registeredRefs[hotKeyNumericID] = ref
         Self.idToAction[hotKeyNumericID] = (ObjectIdentifier(self), action)
         switch action {
-        case .toggle: toggleRef = ref
-        case .search: searchRef = ref
+        case .toggle:
+            toggleRef = ref
+            toggleRegistered = true
+        case .search:
+            searchRef = ref
+            searchRegistered = true
         }
     }
 
@@ -76,6 +84,8 @@ final class GlobalHotKey {
         registeredRefs.removeAll()
         toggleRef = nil
         searchRef = nil
+        toggleRegistered = false
+        searchRegistered = false
     }
 
     private static func installHandlerIfNeeded() {
@@ -108,7 +118,7 @@ final class GlobalHotKey {
             }
             return noErr
         }
-        InstallEventHandler(
+        let status = InstallEventHandler(
             GetApplicationEventTarget(),
             callback,
             1,
@@ -116,6 +126,7 @@ final class GlobalHotKey {
             nil,
             &installedEventHandler
         )
+        handlerInstalled = (status == noErr)
     }
 
     deinit {

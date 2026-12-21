@@ -51,7 +51,7 @@ struct FloatingBarView: View {
         VStack(alignment: .leading, spacing: 8) {
             searchHeader
 
-            if displayedApps.isEmpty {
+            if displayedApps.isEmpty && (isSearching || manager.alwaysHiddenApps.isEmpty) {
                 emptyState
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -124,7 +124,7 @@ struct FloatingBarView: View {
             return .handled
         }
         .onKeyPress(.return) {
-            guard displayedApps.indices.contains(selectedIndex) else { return .ignored }
+            guard isSearching, displayedApps.indices.contains(selectedIndex) else { return .ignored }
             activateApp(displayedApps[selectedIndex])
             return .handled
         }
@@ -155,6 +155,24 @@ struct FloatingBarView: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if manager.protectionStatus.apiAvailable || manager.protectionStatus.controlCenterReadable {
+                Button {
+                    manager.toggleProtectionIndicator()
+                } label: {
+                    Image(systemName: manager.config.hideProtectionIndicator ? "shield.slash.fill" : "shield")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(manager.config.hideProtectionIndicator ? Color.accentColor : Color.secondary)
+                        .frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain)
+                .help(
+                    manager.config.hideProtectionIndicator
+                        ? "Protection Override indicator is hidden. Click to restore."
+                        : "Hide Protection Override indicator"
+                )
+                .accessibilityLabel("Toggle Protection Override indicator")
+            }
 
             Button {
                 onDismiss()
@@ -281,9 +299,9 @@ private struct FloatingBarTile: View {
                     .foregroundStyle(app.isRunning ? .primary : .secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(maxWidth: 64)
+                    .frame(maxWidth: 72)
             }
-            .frame(width: 68, height: 56)
+            .frame(width: 76, height: 56)
             .background(tileBackground)
             .overlay {
                 if isSelected {

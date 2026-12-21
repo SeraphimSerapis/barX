@@ -25,6 +25,25 @@ public enum ControlCenterAllowlist {
         else {
             return nil
         }
+        var index = 0
+        while index + 1 < array.count {
+            guard let keyDict = array[index] as? [String: Any],
+                  let valueDict = array[index + 1] as? [String: Any]
+            else {
+                return nil
+            }
+            if let bundle = keyDict["bundle"] {
+                guard let bundleDict = bundle as? [String: Any],
+                      bundleDict["_0"] is String
+                else {
+                    return nil
+                }
+            }
+            if let isAllowed = valueDict["isAllowed"], !(isAllowed is Bool) {
+                return nil
+            }
+            index += 2
+        }
         return array
     }
 
@@ -75,30 +94,38 @@ public enum ControlCenterAllowlist {
     }
 
     public static func updatingTrackedData(_ data: Data, bundleID targetBundleID: String, isAllowed: Bool) -> Data? {
+        updatingTrackedData(data, updates: [targetBundleID: isAllowed])
+    }
+
+    public static func updatingTrackedData(_ data: Data, updates: [String: Bool]) -> Data? {
         guard var array = parseTrackedArray(from: data) else {
             return nil
         }
+        guard !updates.isEmpty else {
+            return data
+        }
 
-        var updated = false
+        var handled = Set<String>()
         var index = 0
         while index + 1 < array.count {
             if let id = bundleID(fromKeyObject: array[index]),
-               id == targetBundleID,
+               let desiredAllowed = updates[id],
                var valueDict = array[index + 1] as? [String: Any] {
-                valueDict["isAllowed"] = isAllowed
+                valueDict["isAllowed"] = desiredAllowed
                 array[index + 1] = valueDict
-                updated = true
-                break
+                handled.insert(id)
             }
             index += 2
         }
 
-        if !updated {
-            let bundleRef: [String: Any] = ["bundle": ["_0": targetBundleID]]
+        // Insert missing entries deterministically so repeated runs stay stable.
+        for id in updates.keys.filter({ !handled.contains($0) }).sorted().reversed() {
+            guard let desiredAllowed = updates[id] else { continue }
+            let bundleRef: [String: Any] = ["bundle": ["_0": id]]
             let newValue: [String: Any] = [
                 "location": bundleRef,
                 "menuItemLocations": [bundleRef],
-                "isAllowed": isAllowed,
+                "isAllowed": desiredAllowed,
             ]
             array.insert(newValue, at: 0)
             array.insert(bundleRef, at: 0)
@@ -106,6 +133,33 @@ public enum ControlCenterAllowlist {
 
         return try? PropertyListSerialization.data(
             fromPropertyList: array,
+            format: .binary,
+            options: 0
+        )
+    }
+
+    /// Removes every `(key, value)` pair whose `bundle._0` is in `bundleIDs`.
+    public static func removingTrackedEntries(_ data: Data, bundleIDs: Set<String>) -> Data? {
+        guard let array = parseTrackedArray(from: data) else {
+            return nil
+        }
+        guard !bundleIDs.isEmpty else {
+            return data
+        }
+        var filtered: [Any] = []
+        filtered.reserveCapacity(array.count)
+        var index = 0
+        while index + 1 < array.count {
+            if let id = bundleID(fromKeyObject: array[index]), bundleIDs.contains(id) {
+                index += 2
+                continue
+            }
+            filtered.append(array[index])
+            filtered.append(array[index + 1])
+            index += 2
+        }
+        return try? PropertyListSerialization.data(
+            fromPropertyList: filtered,
             format: .binary,
             options: 0
         )
@@ -138,6 +192,7 @@ public enum ControlCenterAllowlist {
             let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             let normalized = normalizeIdentityKey(trimmed)
+            guard normalized != "*allApps" else { return }
             let inferredPath: String?
             if let bundlePath, !bundlePath.isEmpty {
                 inferredPath = bundlePath
@@ -245,7 +300,26 @@ public enum ControlCenterAllowlist {
             }
         }
 
-        walk(plist)
+        // macOS 27 live DisplayInUseState has top-level `clients` and `usage` arrays. Inspect only
+        // `clients` entries and `usage[].source` entries so `usage[].target` and other nested metadata
+        // cannot pull in unrelated system services.
+        if let rootDict = plist as? [String: Any],
+           rootDict["clients"] is [[String: Any]] || rootDict["usage"] is [[String: Any]] {
+            if let topClients = rootDict["clients"] as? [[String: Any]] {
+                for entry in topClients {
+                    inspectClientEntry(entry)
+                }
+            }
+            if let usageEntries = rootDict["usage"] as? [[String: Any]] {
+                for entry in usageEntries {
+                    if let source = entry["source"] as? [String: Any] {
+                        inspectClientEntry(source)
+                    }
+                }
+            }
+        } else {
+            walk(plist)
+        }
 
         return byID.values.sorted { lhs, rhs in
             let cmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)

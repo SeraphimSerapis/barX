@@ -142,6 +142,9 @@ public struct IPCStatusPayload: Codable, Sendable, Equatable {
     public var hiddenCount: Int
     public var alwaysHiddenCount: Int
     public var socketPath: String
+    public var isTrusted: Bool
+    public var hidingBackend: HidingBackend
+    public var needsMenuBarAccess: Bool
 
     public init(
         version: String,
@@ -154,7 +157,10 @@ public struct IPCStatusPayload: Codable, Sendable, Equatable {
         visibleCount: Int,
         hiddenCount: Int,
         alwaysHiddenCount: Int,
-        socketPath: String
+        socketPath: String,
+        isTrusted: Bool = true,
+        hidingBackend: HidingBackend = .assessmentMode,
+        needsMenuBarAccess: Bool = false
     ) {
         self.version = version
         self.isExpanded = isExpanded
@@ -167,6 +173,48 @@ public struct IPCStatusPayload: Codable, Sendable, Equatable {
         self.hiddenCount = hiddenCount
         self.alwaysHiddenCount = alwaysHiddenCount
         self.socketPath = socketPath
+        self.isTrusted = isTrusted
+        self.hidingBackend = hidingBackend
+        self.needsMenuBarAccess = needsMenuBarAccess
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case isExpanded
+        case includeAlwaysHidden
+        case allowListAvailable
+        case assertionActive
+        case clockZoneActive
+        case hideProtectionIndicator
+        case visibleCount
+        case hiddenCount
+        case alwaysHiddenCount
+        case socketPath
+        case isTrusted
+        case hidingBackend
+        case needsMenuBarAccess
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(String.self, forKey: .version)
+        self.isExpanded = try container.decode(Bool.self, forKey: .isExpanded)
+        self.includeAlwaysHidden = try container.decode(Bool.self, forKey: .includeAlwaysHidden)
+        self.allowListAvailable = try container.decode(Bool.self, forKey: .allowListAvailable)
+        self.assertionActive = try container.decode(Bool.self, forKey: .assertionActive)
+        self.clockZoneActive = try container.decode(Bool.self, forKey: .clockZoneActive)
+        self.hideProtectionIndicator = try container.decode(Bool.self, forKey: .hideProtectionIndicator)
+        self.visibleCount = try container.decode(Int.self, forKey: .visibleCount)
+        self.hiddenCount = try container.decode(Int.self, forKey: .hiddenCount)
+        self.alwaysHiddenCount = try container.decode(Int.self, forKey: .alwaysHiddenCount)
+        self.socketPath = try container.decode(String.self, forKey: .socketPath)
+        self.isTrusted = (try? container.decodeIfPresent(Bool.self, forKey: .isTrusted)) ?? true
+        if let backend = try? container.decodeIfPresent(HidingBackend.self, forKey: .hidingBackend) {
+            self.hidingBackend = backend
+        } else {
+            self.hidingBackend = .assessmentMode
+        }
+        self.needsMenuBarAccess = (try? container.decodeIfPresent(Bool.self, forKey: .needsMenuBarAccess)) ?? false
     }
 }
 

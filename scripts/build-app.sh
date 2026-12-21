@@ -43,8 +43,18 @@ if [[ -z "$identity" ]]; then
 fi
 identity="${identity:--}"
 
+# Resolve explicit hashes/names against the keychain so Developer ID certs still get Hardened Runtime.
+resolved_identity_name="$identity"
+if [[ "$identity" != "-" && "$identity" != "Developer ID Application:"* && "$identity" != "Apple Development:"* ]]; then
+    matched_name="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -v id="$identity" 'index($0, id) > 0 { sub(/.*"/, ""); sub(/".*/, ""); print; exit }' || true)"
+    if [[ -n "$matched_name" ]]; then
+        resolved_identity_name="$matched_name"
+    fi
+fi
+
 sign_flags=(--force)
-if [[ "$identity" == "Developer ID Application:"* || "${CODESIGN_HARDENED:-0}" == "1" ]]; then
+if [[ "$resolved_identity_name" == "Developer ID Application:"* || "${CODESIGN_HARDENED:-0}" == "1" ]]; then
     sign_flags+=(--options runtime --timestamp --entitlements Resources/BarX.entitlements)
 fi
 
@@ -56,9 +66,9 @@ codesign --verify --deep --strict "$app"
 # Print only the identity category prefix to avoid exposing Team IDs or hashes.
 if [[ "$identity" == "-" ]]; then
     identity_label="ad-hoc"
-elif [[ "$identity" == "Developer ID Application:"* ]]; then
+elif [[ "$resolved_identity_name" == "Developer ID Application:"* ]]; then
     identity_label="Developer ID Application"
-elif [[ "$identity" == "Apple Development:"* ]]; then
+elif [[ "$resolved_identity_name" == "Apple Development:"* ]]; then
     identity_label="Apple Development"
 else
     identity_label="custom identity"

@@ -151,4 +151,68 @@ struct IPCTransportTests {
         server.stop()
         #expect(!FileManager.default.fileExists(atPath: socketPath))
     }
+
+    @Test func preservesPermissionsOfExistingCustomParentDirectory() throws {
+        let customDir = "/tmp/bx-dir-\(UInt32.random(in: 100000...999999))"
+        try FileManager.default.createDirectory(atPath: customDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: customDir) }
+        #expect(chmod(customDir, 0o755) == 0)
+
+        let socketPath = "\(customDir)/barx.sock"
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "ok"))
+        }
+        try server.start()
+        defer { server.stop() }
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: customDir)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o755)
+    }
+
+    @Test func stopRevokesAlreadyConnectedClient() throws {
+        let socketPath = makeShortSocketPath()
+        defer { _ = unlink(socketPath) }
+
+        let server = LocalIPCServer(socketPath: socketPath) { req in
+            .success(id: req.id, result: .pong(version: "should-not-run"))
+        }
+        try server.start()
+
+        let fd = try IPCTransport.connectSocket(path: socketPath, timeoutSeconds: 2)
+        defer { close(fd) }
+
+        server.stop()
+        let payload = try JSONEncoder().encode(IPCRequest(id: "revoked", command: .ping)) + Data([0x0A])
+        try? IPCTransport.writeAll(fd: fd, data: payload)
+        let reply = (try? IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxResponseBytes)) ?? Data()
+        if !reply.isEmpty {
+            let decoded = try JSONDecoder().decode(IPCResponse.self, from: reply)
+            #expect(!decoded.ok)
+            #expect(decoded.error?.code == "ipc_disabled")
+        }
+    }
+
+    @Test func statusPayloadDecodesLegacyAndUnknownBackendLeniently() throws {
+        let legacyJSON = Data("""
+        {
+          "version": "0.2.0",
+          "isExpanded": false,
+          "includeAlwaysHidden": false,
+          "allowListAvailable": true,
+          "assertionActive": false,
+          "clockZoneActive": false,
+          "hideProtectionIndicator": false,
+          "visibleCount": 1,
+          "hiddenCount": 2,
+          "alwaysHiddenCount": 0,
+          "socketPath": "/tmp/x.sock",
+          "hidingBackend": "future-backend"
+        }
+        """.utf8)
+        let decoded = try JSONDecoder().decode(IPCStatusPayload.self, from: legacyJSON)
+        #expect(decoded.isTrusted == true)
+        #expect(decoded.needsMenuBarAccess == false)
+        #expect(decoded.hidingBackend == .assessmentMode)
+    }
 }

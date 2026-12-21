@@ -20,7 +20,7 @@ The Dec 1 beta workarounds for macOS 27's Protection Override indicator (`AX_TRA
 
 ### Post 2
 
-No sudo, no SIP change, no Full Disk Access, no extra daemon:
+No sudo, no SIP change, no extra daemon (note: on macOS 27.4, `cfprefsd` may require Full Disk Access for Universal Access writes):
 
 1. Adds `DisplayInUseState` clients to `APIUsageLiveActivityHiddenClients` and posts `notify_post`.
 2. Sets `NSStatusItem VisibleCC Item-0 = false` in `-currentHost` and global domains.

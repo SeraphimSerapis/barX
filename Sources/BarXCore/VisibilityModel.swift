@@ -12,6 +12,12 @@ public enum RevealMode: String, Codable, Sendable, CaseIterable {
     case inlineExpand = "inline-expand"
 }
 
+public enum HidingBackend: String, Codable, Sendable, Equatable {
+    case assessmentMode = "assessment-mode"
+    case controlCenter = "control-center"
+    case unavailable
+}
+
 public enum StatusIconStyle: String, Codable, Sendable, CaseIterable {
     case ellipsis
     case chevron
@@ -131,20 +137,32 @@ public struct BarXConfig: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = BarXConfig()
-        self.schemaVersion = try container.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? defaults.schemaVersion
-        self.appRules = try container.decodeIfPresent([String: VisibilityTier].self, forKey: .appRules) ?? defaults.appRules
-        self.defaultVisibility = try container.decodeIfPresent(VisibilityTier.self, forKey: .defaultVisibility) ?? defaults.defaultVisibility
-        self.hiddenSystemItems = try container.decodeIfPresent(Set<Int>.self, forKey: .hiddenSystemItems) ?? defaults.hiddenSystemItems
-        self.revealMode = try container.decodeIfPresent(RevealMode.self, forKey: .revealMode) ?? defaults.revealMode
-        self.autoRehideSeconds = try container.decodeIfPresent(Double.self, forKey: .autoRehideSeconds) ?? defaults.autoRehideSeconds
-        self.hoverToReveal = try container.decodeIfPresent(Bool.self, forKey: .hoverToReveal) ?? defaults.hoverToReveal
-        self.clockZoneFixEnabled = try container.decodeIfPresent(Bool.self, forKey: .clockZoneFixEnabled) ?? defaults.clockZoneFixEnabled
-        self.clockZoneWidth = try container.decodeIfPresent(Double.self, forKey: .clockZoneWidth) ?? defaults.clockZoneWidth
-        self.hideProtectionIndicator = try container.decodeIfPresent(Bool.self, forKey: .hideProtectionIndicator) ?? defaults.hideProtectionIndicator
-        self.ipcEnabled = try container.decodeIfPresent(Bool.self, forKey: .ipcEnabled) ?? defaults.ipcEnabled
-        self.iconStyle = try container.decodeIfPresent(StatusIconStyle.self, forKey: .iconStyle) ?? defaults.iconStyle
-        self.toggleHotKey = try container.decodeIfPresent(HotKeySpec.self, forKey: .toggleHotKey) ?? defaults.toggleHotKey
-        self.searchHotKey = try container.decodeIfPresent(HotKeySpec.self, forKey: .searchHotKey) ?? defaults.searchHotKey
+        self.schemaVersion = (try? container.decodeIfPresent(Int.self, forKey: .schemaVersion)) ?? defaults.schemaVersion
+        if let rules = try? container.decodeIfPresent([String: VisibilityTier].self, forKey: .appRules) {
+            self.appRules = rules
+        } else if let rawRules = try? container.decodeIfPresent([String: String].self, forKey: .appRules) {
+            var filtered: [String: VisibilityTier] = [:]
+            for (bundleID, rawTier) in rawRules {
+                if let tier = VisibilityTier(rawValue: rawTier) {
+                    filtered[bundleID] = tier
+                }
+            }
+            self.appRules = filtered
+        } else {
+            self.appRules = defaults.appRules
+        }
+        self.defaultVisibility = (try? container.decodeIfPresent(VisibilityTier.self, forKey: .defaultVisibility)) ?? defaults.defaultVisibility
+        self.hiddenSystemItems = (try? container.decodeIfPresent(Set<Int>.self, forKey: .hiddenSystemItems)) ?? defaults.hiddenSystemItems
+        self.revealMode = (try? container.decodeIfPresent(RevealMode.self, forKey: .revealMode)) ?? defaults.revealMode
+        self.autoRehideSeconds = (try? container.decodeIfPresent(Double.self, forKey: .autoRehideSeconds)) ?? defaults.autoRehideSeconds
+        self.hoverToReveal = (try? container.decodeIfPresent(Bool.self, forKey: .hoverToReveal)) ?? defaults.hoverToReveal
+        self.clockZoneFixEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .clockZoneFixEnabled)) ?? defaults.clockZoneFixEnabled
+        self.clockZoneWidth = (try? container.decodeIfPresent(Double.self, forKey: .clockZoneWidth)) ?? defaults.clockZoneWidth
+        self.hideProtectionIndicator = (try? container.decodeIfPresent(Bool.self, forKey: .hideProtectionIndicator)) ?? defaults.hideProtectionIndicator
+        self.ipcEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .ipcEnabled)) ?? defaults.ipcEnabled
+        self.iconStyle = (try? container.decodeIfPresent(StatusIconStyle.self, forKey: .iconStyle)) ?? defaults.iconStyle
+        self.toggleHotKey = (try? container.decodeIfPresent(HotKeySpec.self, forKey: .toggleHotKey)) ?? defaults.toggleHotKey
+        self.searchHotKey = (try? container.decodeIfPresent(HotKeySpec.self, forKey: .searchHotKey)) ?? defaults.searchHotKey
     }
 }
 
@@ -164,11 +182,19 @@ public final class BarXConfigStore: Sendable {
     }
 
     public func load() -> BarXConfig {
-        guard let data = try? Data(contentsOf: url) else {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else {
             return BarXConfig()
         }
         let decoder = JSONDecoder()
-        return (try? decoder.decode(BarXConfig.self, from: data)) ?? BarXConfig()
+        do {
+            return try decoder.decode(BarXConfig.self, from: data)
+        } catch {
+            let backupURL = url.deletingLastPathComponent()
+                .appendingPathComponent("\(url.lastPathComponent).corrupt-\(Int(Date().timeIntervalSince1970))")
+            try? data.write(to: backupURL, options: .atomic)
+            _ = chmod(backupURL.path, 0o600)
+            return BarXConfig()
+        }
     }
 
     public func save(_ config: BarXConfig) throws {
@@ -186,5 +212,54 @@ public final class BarXConfigStore: Sendable {
         let data = try encoder.encode(config)
         try data.write(to: url, options: .atomic)
         _ = chmod(url.path, 0o600)
+    }
+}
+
+/// Persists the exact set of bundle IDs that BarX itself switched to `isAllowed = false`
+/// in Control Center's `trackedApplications`, so expand/quit/crash-recovery never touch
+/// apps the user manually disabled in System Settings.
+public struct ManagedHiddenLedgerStore: Sendable {
+    public static var defaultURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("BarX", isDirectory: true)
+            .appendingPathComponent("managed-hidden.json", isDirectory: false)
+    }
+
+    public let url: URL
+
+    public init(url: URL = ManagedHiddenLedgerStore.defaultURL) {
+        self.url = url
+    }
+
+    public func load() -> Set<String> {
+        guard let data = try? Data(contentsOf: url),
+              let ids = try? JSONDecoder().decode([String].self, from: data)
+        else {
+            return []
+        }
+        return Set(ids)
+    }
+
+    public func save(_ bundleIDs: Set<String>) throws {
+        let fm = FileManager.default
+        let directory = url.deletingLastPathComponent()
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
+        )
+        _ = chmod(directory.path, 0o700)
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(bundleIDs.sorted())
+        try data.write(to: url, options: .atomic)
+        _ = chmod(url.path, 0o600)
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: url)
     }
 }

@@ -107,8 +107,8 @@ public enum Layout {
         return CGPoint(x: x, y: anchor.midY)
     }
 
-    /// Returns true when `frame` is empty, null, or clipped outside `menuBarBounds`.
-    public static func isLikelyOffScreenOrNotched(_ frame: CGRect, menuBarBounds: CGRect) -> Bool {
+    /// Returns true when `frame` is empty, null, clipped outside `menuBarBounds`, or occluded by `notchRect`.
+    public static func isLikelyOffScreenOrNotched(_ frame: CGRect, menuBarBounds: CGRect, notchRect: CGRect? = nil) -> Bool {
         if frame.isNull || frame.isEmpty || menuBarBounds.isNull || menuBarBounds.isEmpty {
             return true
         }
@@ -116,6 +116,9 @@ public enum Layout {
             return true
         }
         if frame.maxY <= menuBarBounds.minY || frame.minY >= menuBarBounds.maxY {
+            return true
+        }
+        if let notchRect, !notchRect.isNull, !notchRect.isEmpty, frame.intersects(notchRect) {
             return true
         }
         return false

@@ -29,15 +29,19 @@ macOS 27's single `MenuBarAgent` bar breaks classic spacer tricks.
   in the menu bar.
 * **Auto-rehide and hover.** Optionally collapse after a delay (`autoRehideSeconds`, default `5.0`,
   `0` disables) or expand on pointer hover.
-* **Clock-zone fix.** Temporarily lifts the allow-list restriction when the pointer enters the clock
-  zone (`clockZoneWidth`, default `220` pt) so Notification Center clicks work.
-* **System items control.** Optionally hide system items such as Wi-Fi (`6`) or Sound (`5`) while
-  collapsed.
+* **Clock-zone fix (macOS 27.0-27.3).** Temporarily lifts the assessment-mode allow-list restriction
+  when the pointer enters the clock zone (`clockZoneWidth`, default `220` pt) so Notification Center
+  clicks work. Not needed on macOS 27.4's Control Center backend.
+* **System items control (macOS 27.0-27.3).** Optionally hide system items such as Wi-Fi (`6`) or
+  Sound (`5`) while collapsed on the assessment-mode backend.
 * **CLI and agent control.** Inspect state, change tiers, reveal items, and manage config from the
   terminal or AI agents. See [docs/agent-cli.md](docs/agent-cli.md).
 
-Quitting BarX, or BarX crashing, restores every icon because macOS drops the assertion when the
-process exits.
+On macOS 27.0-27.3 (assessment-mode backend), quitting or crashing restores every icon automatically.
+On macOS 27.4 (Control Center backend), hiding updates `trackedApplications` persistently while BarX
+tracks BarX-managed bundle IDs in `~/Library/Application Support/BarX/managed-hidden.json`. Quitting
+gracefully (including `SIGTERM`/`SIGINT`) restores every BarX-managed icon; after a hard crash or
+uninstall, relaunching BarX or running `barx restore-menubar` replays the ledger to restore them.
 
 ## Build, install, and notarize
 
@@ -67,7 +71,10 @@ BarX must run from `/Applications/BarX.app`. macOS 27 only matches allow-listed 
 installed there; running from another folder hides BarX's own icon.
 
 On first launch, grant Accessibility permission in System Settings > Privacy & Security >
-Accessibility.
+Accessibility. On macOS 27.4, also allow **Menu Bar preferences access** (Control Center
+`trackedApplications`) when prompted in BarX Settings so BarX can hide icons. Hiding the Protection
+Override indicator (`com.apple.universalaccess`) additionally requires write permission that macOS
+27.4's `cfprefsd` may gate behind Full Disk Access.
 
 ## `barx` CLI quickstart
 
@@ -103,7 +110,9 @@ or SIP changes:
 Pass `--bundle <id>` (repeatable) to include extra clients, or `--fixture-dir <dir>` to test against
 temporary plists. Originals are backed up to `~/.config/hide-ax-indicator/backup.json` on the first
 run so `restore` puts back exact values. You can also control this from BarX Settings under
-**Indicator** or via `barx indicator <status|hide|restore>`.
+**Indicator**, the status item menu, the floating bar shield button, or via
+`barx indicator <status|hide|restore>`. Note that the standalone script and BarX app maintain
+separate backups; restore using the same tool you used to hide.
 
 Run the script's fixture test suite with:
 
@@ -116,30 +125,34 @@ Run the script's fixture test suite with:
 | Job | Mechanism | Public API |
 | --- | --- | --- |
 | Find icons, owners, and frames | `AXExtrasMenuBar` of each running app | Yes |
-| Hide icons | Assessment-mode allow-list in `MenuBarClientCore` | No, private framework |
+| Hide icons | `MenuBarClientCore` allow-list (27.0-27.3) or Control Center `trackedApplications` (27.4+) | No, private framework / undocumented plist |
 | Open a hidden icon's menu | `AXPress` on the item | Yes |
 | Filter disabled menu bar items | Control Center `trackedApplications` plist | No, undocumented plist |
 | Hide Protection Override indicator | `APIUsageLiveActivityHiddenClients` and `AXVisualSupportAgent` prefs | No, private symbol/prefs |
 | CLI and agent control | Unix domain socket (`getpeereid` same-UID auth) | Yes |
 
 Private symbols live in `Sources/MenuBarPrivate` and resolve at runtime. If a macOS update removes
-them, BarX fails open and leaves icons visible. See [docs/decisions.md](docs/decisions.md) for the
-design trade-offs.
+them, BarX fails open on assessment mode and refuses to overwrite malformed `trackedApplications`
+data on Control Center mode. See [docs/decisions.md](docs/decisions.md) for the design trade-offs.
 
 ## Limitations on macOS 27
 
 * Hiding works per app. If an app shows two menu bar icons, both share one visibility tier.
-* Relying on `MenuBarClientCore` rules out Mac App Store distribution and can break in a future macOS
-  update.
-* BarX must live in `/Applications`; translocated or non-`/Applications` copies get hidden by the
-  allow-list.
+* On macOS 27.4, `MenuBarAgent` rejects `MBAssessmentModeAssertion` with a missing entitlement error,
+  so BarX uses Control Center's `trackedApplications` plist instead. System-item hiding (`wifi`,
+  `sound`) and the clock-zone fix only apply on the 27.0-27.3 assessment-mode backend.
+* Relying on private APIs and undocumented plists rules out Mac App Store distribution and can break
+  in a future macOS update.
+* BarX should live in `/Applications`; translocated or non-`/Applications` copies get hidden by the
+  assessment-mode allow-list.
 * Apps without a bundle ID cannot be allow-listed while collapsed.
-* While the assessment assertion is active, clicking the clock does not open Notification Center
-  unless the clock-zone fix is enabled (enabled by default).
-* Icons behind the notch or off-screen cannot be reliably interacted with visually, though BarX flags
-  them in `barx list`.
+* On macOS 27.0-27.3, while the assessment assertion is active, clicking the clock does not open
+  Notification Center unless the clock-zone fix is enabled (enabled by default).
+* Notch occlusion detection uses `safeAreaInsets` and `auxiliaryTopLeftArea`/`auxiliaryTopRightArea`;
+  some off-screen items still cannot be clicked synthetically and rely on `AXPress`.
 * Control Center's `trackedApplications` and Universal Access's `DisplayInUseState` are undocumented
-  plists. If macOS changes their schema or denies access, BarX fails soft and leaves them unmodified.
+  plists. BarX validates every alternating key/value pair and leaves malformed or unreadable plists
+  unmodified.
 
 ## Develop
 

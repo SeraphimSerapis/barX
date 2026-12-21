@@ -33,21 +33,31 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
+@MainActor
+@Observable
+final class SettingsNavigationState {
+    var selectedSection: SettingsSection = .apps
+}
+
 struct SettingsView: View {
     let manager: MenuBarManager
-    @State private var selectedSection: SettingsSection = .apps
+    @Bindable var navigation: SettingsNavigationState
 
     var body: some View {
-        NavigationSplitView {
-            List(SettingsSection.allCases, selection: $selectedSection) { section in
+        HStack(spacing: 0) {
+            List(SettingsSection.allCases, selection: $navigation.selectedSection) { section in
                 Label(section.title, systemImage: section.systemImage)
                     .tag(section)
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190, max: 220)
-        } detail: {
+            .scrollContentBackground(.hidden)
+            .frame(width: 185)
+            .background(Color(nsColor: .underPageBackgroundColor).opacity(0.45))
+
+            Divider()
+
             Group {
-                switch selectedSection {
+                switch navigation.selectedSection {
                 case .apps:
                     AppsSettingsPane(manager: manager)
                 case .menuBar:
@@ -61,7 +71,6 @@ struct SettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .navigationTitle(selectedSection.title)
         }
         .frame(minWidth: 680, minHeight: 480)
     }
@@ -82,9 +91,19 @@ private struct AppsSettingsPane: View {
     let manager: MenuBarManager
     @State private var searchQuery = ""
     @State private var filter: AppFilter = .all
+    @State private var menuBarIconsOnly = true
+
+    private var scopedApps: [ManagedApp] {
+        manager.managedThirdPartyApps.filter { app in
+            if manager.isTrusted && menuBarIconsOnly && !app.hasLiveItem && manager.config.appRules[app.bundleID] == nil {
+                return false
+            }
+            return true
+        }
+    }
 
     private var filteredApps: [ManagedApp] {
-        manager.managedThirdPartyApps.filter { app in
+        scopedApps.filter { app in
             switch filter {
             case .all: break
             case .visible: if app.tier != .visible { return false }
@@ -102,8 +121,20 @@ private struct AppsSettingsPane: View {
         }
     }
 
+    private var scopedVisibleCount: Int {
+        scopedApps.filter { $0.tier == .visible && !$0.disallowedBySystemSettings }.count
+    }
+
+    private var scopedHiddenCount: Int {
+        scopedApps.filter { $0.tier == .hidden }.count
+    }
+
+    private var scopedAlwaysHiddenCount: Int {
+        scopedApps.filter { $0.tier == .alwaysHidden }.count
+    }
+
     private var disabledInSettingsCount: Int {
-        manager.managedThirdPartyApps.filter(\.disallowedBySystemSettings).count
+        scopedApps.filter(\.disallowedBySystemSettings).count
     }
 
     var body: some View {
@@ -112,10 +143,21 @@ private struct AppsSettingsPane: View {
                 HStack(spacing: 10) {
                     Image(systemName: "lock.fill")
                         .foregroundStyle(.orange)
-                    Text("Accessibility access is required to scan and open menu bar icons.")
+                    Text("Accessibility access (System & App Protection Override) is required to scan and open menu bar icons.")
                         .font(.callout)
                     Spacer()
-                    Button("Grant Access...") { manager.requestAccessibility() }
+                    Button("Grant Access...") { manager.openAccessibilitySettings() }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            } else if manager.needsMenuBarAccess {
+                HStack(spacing: 10) {
+                    Image(systemName: "menubar.rectangle")
+                        .foregroundStyle(.orange)
+                    Text("macOS 27.4 requires Menu Bar preferences access to hide icons.")
+                        .font(.callout)
+                    Spacer()
+                    Button("Allow Menu Bar Access...") { _ = manager.requestMenuBarAccess() }
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
@@ -143,7 +185,7 @@ private struct AppsSettingsPane: View {
             }
 
             HStack(spacing: 12) {
-                Text("\(manager.visibleApps.count) visible, \(manager.hiddenApps.count) hidden, \(manager.alwaysHiddenApps.count) always hidden")
+                Text("\(scopedVisibleCount) visible, \(scopedHiddenCount) hidden, \(scopedAlwaysHiddenCount) always hidden")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if disabledInSettingsCount > 0 {
@@ -152,12 +194,18 @@ private struct AppsSettingsPane: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if let msg = manager.statusMessage {
-                    Text(msg)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
-                }
+                Toggle("Menu bar icons only", isOn: manager.isTrusted ? $menuBarIconsOnly : .constant(false))
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(!manager.isTrusted)
+            }
+
+            if let msg = manager.statusMessage {
+                Text(msg)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
 
             List(filteredApps) { app in
@@ -229,7 +277,13 @@ private struct AppTierRow: View {
                 "Visibility",
                 selection: Binding(
                     get: { app.tier },
-                    set: { onTierChange($0) }
+                    set: { newTier in
+                        guard newTier != app.tier else { return }
+                        // Defer state mutation off the SwiftUI layout pass to avoid AttributeGraph cycles.
+                        Task { @MainActor in
+                            onTierChange(newTier)
+                        }
+                    }
                 )
             ) {
                 Text("Visible").tag(VisibilityTier.visible)
@@ -299,6 +353,12 @@ private struct MenuBarSettingsPane: View {
                         set: { value in manager.updateConfig { $0.clockZoneFixEnabled = value } }
                     )
                 )
+                .disabled(manager.hidingBackend != .assessmentMode)
+                if manager.hidingBackend != .assessmentMode {
+                    Text("Only needed on the macOS 27.0-27.3 assessment-mode backend.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Appearance & Defaults") {
@@ -336,6 +396,7 @@ private struct MenuBarSettingsPane: View {
                         set: { hidden in manager.setSystemItemHidden(.wifi, hidden: hidden) }
                     )
                 )
+                .disabled(manager.hidingBackend != .assessmentMode)
                 Toggle(
                     "Hide Sound when collapsed",
                     isOn: Binding(
@@ -343,11 +404,45 @@ private struct MenuBarSettingsPane: View {
                         set: { hidden in manager.setSystemItemHidden(.sound, hidden: hidden) }
                     )
                 )
+                .disabled(manager.hidingBackend != .assessmentMode)
+                if manager.hidingBackend != .assessmentMode {
+                    Text("Hiding Wi-Fi and Sound requires the macOS 27.0-27.3 assessment-mode backend.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Toggle(
+                    "Hide Protection Override indicator",
+                    isOn: Binding(
+                        get: { manager.config.hideProtectionIndicator },
+                        set: { hidden in manager.setProtectionIndicatorHidden(hidden) }
+                    )
+                )
+                Text("Hides the macOS 27.3+ blue accessibility pill and AXVisualSupportAgent icon. Originals are backed up automatically.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Keyboard Shortcuts") {
-                LabeledContent("Toggle hidden icons", value: manager.config.toggleHotKey.displayString)
-                LabeledContent("Open quick search", value: manager.config.searchHotKey.displayString)
+                LabeledContent("Toggle hidden icons") {
+                    HStack(spacing: 6) {
+                        Text(manager.config.toggleHotKey.displayString)
+                        if !manager.toggleHotKeyRegistered {
+                            Text("Unavailable (conflict)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
+                LabeledContent("Open quick search") {
+                    HStack(spacing: 6) {
+                        Text(manager.config.searchHotKey.displayString)
+                        if !manager.searchHotKeyRegistered {
+                            Text("Unavailable (conflict)")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
@@ -363,6 +458,70 @@ private struct IndicatorSettingsPane: View {
     var body: some View {
         let status = manager.protectionStatus
         Form {
+            if !status.universalAccessWritable {
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Write access required for Universal Access", systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                        Text("BarX can read active apps, but macOS blocks writing Universal Access preferences. Grant file access below or add BarX to Full Disk Access, then relaunch BarX.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button("Grant Universal Access Write...") {
+                                if manager.protectionService.requestAccess(for: .universalAccess) {
+                                    manager.refreshProtectionStatus()
+                                }
+                            }
+                            Button("Open Full Disk Access...") {
+                                manager.openFullDiskAccessSettings()
+                            }
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            Section("Protection Override Indicator") {
+                Toggle(
+                    "Hide Protection Override indicator",
+                    isOn: Binding(
+                        get: { manager.config.hideProtectionIndicator },
+                        set: { value in
+                            actionMessage = nil
+                            manager.setProtectionIndicatorHidden(value)
+                        }
+                    )
+                )
+
+                HStack {
+                    Button("Refresh Status") {
+                        actionMessage = nil
+                        manager.refreshProtectionStatus()
+                    }
+                    Button("Restore Original") {
+                        actionMessage = nil
+                        Task {
+                            switch await manager.restoreProtectionIndicator() {
+                            case .success:
+                                actionMessage = "Restored original indicator settings."
+                            case let .failure(error):
+                                actionMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+
+                if let message = manager.statusMessage ?? actionMessage ?? status.message {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(manager.statusMessage != nil ? Color.orange : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             Section("Live Status") {
                 LabeledContent("macOS version", value: status.macOSVersion)
                 LabeledContent("Private Live Activity API", value: status.apiAvailable ? "Available" : "Unavailable")
@@ -372,57 +531,46 @@ private struct IndicatorSettingsPane: View {
                     value: status.axVisualIconAllowed.map { $0 ? "Visible" : "Hidden" } ?? "Unknown"
                 )
                 LabeledContent("Control Center plist", value: status.controlCenterReadable ? "Readable" : "Needs access")
-                LabeledContent("Universal Access plist", value: status.universalAccessReadable ? "Readable" : "Needs access")
+                LabeledContent("Universal Access plist") {
+                    Text(
+                        status.universalAccessWritable
+                            ? "Writable (filesystem)"
+                            : (status.universalAccessReadable ? "Read-only (write blocked)" : "Needs access")
+                    )
+                    .foregroundStyle(status.universalAccessWritable ? Color.green : Color.orange)
+                }
+                if manager.protectionService.hasExternalScriptBackup {
+                    Text("A separate backup from scripts/hide-ax-indicator.sh exists at ~/.config/hide-ax-indicator/backup.json. Restore it with './scripts/hide-ax-indicator.sh restore' if you hid the indicator via the script.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !status.activeClients.isEmpty {
-                    LabeledContent("Detected clients") {
+                    LabeledContent("Detected clients (\(status.activeClients.count))") {
                         Text(status.activeClients.map(\.displayName).joined(separator: ", "))
                             .foregroundStyle(.secondary)
                     }
                 }
             }
 
-            Section("Override") {
-                Toggle(
-                    "Hide Protection Override indicator",
-                    isOn: Binding(
-                        get: { manager.config.hideProtectionIndicator },
-                        set: { value in manager.updateConfig { $0.hideProtectionIndicator = value } }
-                    )
-                )
-
-                HStack {
-                    Button("Refresh Status") {
-                        manager.refreshProtectionStatus()
-                    }
-                    Button("Restore Original") {
-                        manager.updateConfig { $0.hideProtectionIndicator = false }
-                        actionMessage = "Restored original indicator settings."
-                    }
-                }
-
-                if let message = actionMessage ?? status.message {
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Section("Scoped Access (No Full Disk Access Needed)") {
+            Section("Access") {
                 HStack {
                     Button("Grant Control Center Access...") {
-                        if manager.protectionService.requestAccess(for: .controlCenter) {
-                            manager.refreshProtectionStatus()
-                        }
+                        _ = manager.requestMenuBarAccess()
                     }
-                    Button("Grant Universal Access Read...") {
+                    Button("Grant Universal Access Write...") {
                         if manager.protectionService.requestAccess(for: .universalAccess) {
                             manager.refreshProtectionStatus()
                         }
                     }
+                    Button("Open Full Disk Access...") {
+                        manager.openFullDiskAccessSettings()
+                    }
                 }
-                Text("BarX saves original values before changing anything. Nothing is modified unless you opt in above.")
+                Text("BarX saves original values before changing anything. Nothing is modified unless you opt in above. On macOS 27.4, cfprefsd may require Full Disk Access for Universal Access writes.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)
@@ -472,6 +620,10 @@ private struct AgentCLISettingsPane: View {
                         .textSelection(.enabled)
                         .foregroundStyle(.secondary)
                 }
+                Text("While enabled, any process running under your macOS user account can connect and invoke BarX's permissions. Turn this off when you do not need CLI or agent automation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Commands") {
@@ -531,23 +683,49 @@ private struct GeneralSettingsPane: View {
                             .foregroundStyle(manager.isTrusted ? .green : .orange)
                         Text(manager.isTrusted ? "Trusted" : "Not trusted")
                         if !manager.isTrusted {
-                            Button("Grant...") { manager.requestAccessibility() }
+                            Button("Grant...") { manager.openAccessibilitySettings() }
                                 .controlSize(.small)
                         }
                         Button("Open Settings") {
-                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-                                NSWorkspace.shared.open(url)
-                            }
+                            manager.openAccessibilitySettings()
                         }
                         .controlSize(.small)
+                    }
+                }
+                Text("Called \"System & App Protection Override\" on macOS 27.3+. After switching signing identities (such as Apple Development to Developer ID), remove BarX with '-' and re-enable it there.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                LabeledContent("Hiding engine") {
+                    Text(hidingEngineLabel)
+                }
+
+                if manager.hidingBackend == .controlCenter {
+                    LabeledContent("Menu Bar access") {
+                        HStack(spacing: 8) {
+                            Image(systemName: manager.hasMenuBarAccess ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(manager.hasMenuBarAccess ? .green : .orange)
+                            Text(manager.hasMenuBarAccess ? "Allowed" : "Required")
+                            if !manager.hasMenuBarAccess {
+                                Button("Allow...") { _ = manager.requestMenuBarAccess() }
+                                    .controlSize(.small)
+                            }
+                        }
                     }
                 }
 
                 LabeledContent("MenuBarClientCore") {
                     HStack(spacing: 6) {
-                        Image(systemName: manager.canHide ? "checkmark.circle.fill" : "xmark.circle.fill")
-                            .foregroundStyle(manager.canHide ? .green : .orange)
-                        Text(manager.canHide ? "Available" : "Unavailable")
+                        if manager.hidingBackend == .controlCenter {
+                            Image(systemName: "info.circle.fill")
+                                .foregroundStyle(.secondary)
+                            Text("Entitlement-restricted on macOS 27.4+")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Image(systemName: manager.canHide ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .foregroundStyle(manager.canHide ? .green : .orange)
+                            Text(manager.canHide ? "Available" : "Unavailable")
+                        }
                     }
                 }
             }
@@ -579,6 +757,17 @@ private struct GeneralSettingsPane: View {
         }
     }
 
+    private var hidingEngineLabel: String {
+        switch manager.hidingBackend {
+        case .controlCenter:
+            return "Control Center (macOS 27.4+)"
+        case .assessmentMode:
+            return "MenuBarClientCore (macOS 27.0-27.3)"
+        case .unavailable:
+            return "Unavailable"
+        }
+    }
+
     private func updateLaunchAtLogin(_ enabled: Bool) {
         let previous = SMAppService.mainApp.status
         do {
@@ -599,28 +788,32 @@ private struct GeneralSettingsPane: View {
 @MainActor
 final class SettingsWindowController {
     private let manager: MenuBarManager
+    private let navigation = SettingsNavigationState()
     private var window: NSWindow?
 
     init(manager: MenuBarManager) {
         self.manager = manager
     }
 
-    func show() {
+    func show(section: SettingsSection? = nil) {
+        if let section {
+            navigation.selectedSection = section
+        }
         Task { await manager.rescan() }
         let window = window ?? makeWindow()
         self.window = window
+        window.contentView?.needsLayout = true
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
     }
 
     private func makeWindow() -> NSWindow {
-        let hosting = NSHostingController(rootView: SettingsView(manager: manager))
+        let hosting = NSHostingController(rootView: SettingsView(manager: manager, navigation: navigation))
         let window = NSWindow(contentViewController: hosting)
-        window.title = "BarX"
+        window.title = "BarX Settings"
         window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
-        window.toolbarStyle = .unified
         window.minSize = NSSize(width: 680, height: 480)
-        window.setContentSize(NSSize(width: 760, height: 540))
+        window.setContentSize(NSSize(width: 780, height: 540))
         window.isReleasedWhenClosed = false
         window.center()
         return window

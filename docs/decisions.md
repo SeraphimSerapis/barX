@@ -136,6 +136,32 @@ should require explicit user intent.
 **Revisit when** Apple exposes a public setting for Accessibility Live Activity pills or changes
 `DisplayInUseState` / `APIUsageLiveActivityHiddenClients`.
 
+## Control Center hiding backend and transactional recovery ledger on macOS 27.4+
+
+2026-12-21
+
+**Decision.** On macOS 27.4 and newer, hide third-party apps by toggling `isAllowed` in Control
+Center's `trackedApplications` plist instead of calling `MBAssessmentModeAssertion`. Persist a
+recovery ledger at `~/Library/Application Support/BarX/managed-hidden.json` containing the union of
+previous and proposed BarX-managed bundle IDs before every write, verify writes via a fresh
+`defaults export`, handle `SIGTERM`/`SIGINT` so graceful quits restore icons, and expose an offline
+`barx restore-menubar` recovery command.
+
+**Why.** macOS 27.4's `MenuBarAgent` rejects `MBAssessmentModeAssertion` with
+`VisibilityRestrictionError error 1` (`missing entitlement: com.apple.private.menubar.visibility-restriction`).
+Unlike a temporary assertion, Control Center edits persist across crashes, kills, and uninstalls, so
+recovery state must survive every failure boundary without overwriting pre-existing user settings.
+
+**Trade-offs.**
+
+* Requires Control Center preferences access granted by the user.
+* `hiddenSystemItems` and the clock-zone workaround apply only on the 27.0-27.3 assessment-mode
+  backend.
+* Strict alternating `[key, value]` validation and post-write verification add a small `defaults`
+  read-back cost on each mutation.
+
+**Revisit when** Apple ships a public menu bar management API or changes `trackedApplications`.
+
 ## Developer ID Application and Hardened Runtime signing priority
 
 2026-12-21

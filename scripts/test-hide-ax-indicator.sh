@@ -222,4 +222,186 @@ test "${BAD_CC_BEFORE}" = "$(shasum -a 256 "${BAD_DIR}/group.com.apple.controlce
 test "${BAD_UA_BEFORE}" = "$(shasum -a 256 "${BAD_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
 echo "PASS: malformed trackedApplications exits non-zero and leaves files untouched"
 
+# 8. --help lists the grant subcommand.
+HELP_OUT="$("${TARGET}" --help)"
+printf '%s\n' "${HELP_OUT}" | grep -qE '^\s*grant\s+'
+echo "PASS: --help lists grant"
+
+# 9. grant in fixture mode exits 0 without opening UI.
+GRANT_OUT="$("${TARGET}" grant --fixture-dir "${TMPDIR_FIXTURE}")"
+printf '%s\n' "${GRANT_OUT}" | grep -q "Fixture mode"
+echo "PASS: grant --fixture-dir exits 0 without UI"
+
+# 10. Unreadable Control Center plist during hide --dry-run reports detected clients + hint and exits non-zero.
+UNREAD_DIR="${TMPDIR_FIXTURE}/unreadable"
+mkdir -p "${UNREAD_DIR}"
+/usr/bin/python3 - "${UNREAD_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"DisplayInUseState": plistlib.dumps({"clients": [{"client": {"identityKey": "bundle:com.example.BlockedApp"}}]}, fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+UNREAD_UA_BEFORE="$(shasum -a 256 "${UNREAD_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
+chmod 000 "${UNREAD_DIR}/group.com.apple.controlcenter.plist"
+set +e
+UNREAD_STDOUT="$("${TARGET}" hide --dry-run --fixture-dir "${UNREAD_DIR}" 2>"${UNREAD_DIR}/stderr.txt")"
+UNREAD_RC=$?
+set -e
+UNREAD_STDERR="$(cat "${UNREAD_DIR}/stderr.txt")"
+chmod 600 "${UNREAD_DIR}/group.com.apple.controlcenter.plist"
+if [[ "${UNREAD_RC}" -eq 0 ]]; then
+    echo "FAIL: expected non-zero exit for unreadable Control Center plist" >&2
+    exit 1
+fi
+printf '%s\n' "${UNREAD_STDOUT}" | grep -q "com.example.BlockedApp"
+printf '%s\n' "${UNREAD_STDOUT}" | grep -q "blocked by macOS privacy"
+printf '%s\n' "${UNREAD_STDERR}" | grep -q "hide-ax-indicator.sh grant"
+test ! -e "${UNREAD_DIR}/backup.json"
+test "${UNREAD_UA_BEFORE}" = "$(shasum -a 256 "${UNREAD_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
+echo "PASS: unreadable Control Center plist dry-run reports clients and grant hint"
+
+# 11. macOS 27 defaults delete missing-key phrasing is treated as already absent, not a permission error.
+/usr/bin/python3 - "${TARGET}" <<'PY'
+import re, subprocess, sys
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+m = re.search(r"<<'PY'\n(.*)\nPY\s*$", src, re.S)
+assert m, "Could not locate embedded Python source"
+ns = {"__name__": "hide_ax_test_mod"}
+exec(compile(m.group(1), sys.argv[1], "exec"), ns)
+
+missing_samples = [
+    b"Error: Could not find key 'APIUsageLiveActivityHiddenClients' in domain 'com.apple.universalaccess'.\nDefaults have not been changed.\n",
+    b"Error: Domain 'com.apple.accessibility.AXVisualSupportAgent' not found.\n",
+    b"The domain/default pair of (com.example, foo) does not exist\n",
+    b"Cannot find key foo\n",
+    b"No such key foo\n",
+    b"Key doesn't exist\n",
+]
+for raw in missing_samples:
+    fake = subprocess.CompletedProcess(["defaults"], 1, b"", raw)
+    assert ns["is_defaults_not_found"](fake) is True, raw
+
+assert ns["is_defaults_permission_error"]("Permission denied") is True
+assert ns["is_defaults_permission_error"]("Could not write domain com.apple.universalaccess") is True
+assert ns["is_defaults_permission_error"]("Error: Could not find key 'foo' in domain 'bar'.") is False
+PY
+echo "PASS: macOS 27 defaults missing-key and permission error detection"
+
+# 12. usage[].source entries are extracted while usage[].target and *allApps are ignored.
+USAGE_DIR="${TMPDIR_FIXTURE}/usage"
+mkdir -p "${USAGE_DIR}"
+/usr/bin/python3 - "${USAGE_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+display_state = {
+    "version": 1,
+    "clients": [
+        {"client": {"identityKey": "bundle:com.example.ClientApp"}},
+        {"client": {"identityKey": "*allApps"}},
+    ],
+    "usage": [
+        {
+            "source": {"identityKey": "bundle:com.example.SourceOnly"},
+            "target": {"identityKey": "bundle:com.apple.TargetIgnored"},
+        },
+        {
+            "source": {"identityKey": "bundle:com.example.ClientApp"},
+            "target": {"identityKey": "*allApps"},
+        },
+        {
+            "source": {"identityKey": "*allApps"},
+            "target": {"identityKey": "bundle:com.apple.OtherTarget"},
+        },
+    ],
+}
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"DisplayInUseState": plistlib.dumps(display_state, fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+USAGE_STATUS="$("${TARGET}" status --json --fixture-dir "${USAGE_DIR}")"
+/usr/bin/python3 - "${USAGE_STATUS}" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert s["detectedClients"] == ["com.example.ClientApp", "com.example.SourceOnly"], s
+PY
+"${TARGET}" hide --fixture-dir "${USAGE_DIR}" >/dev/null
+/usr/bin/python3 - "${USAGE_DIR}" <<'PY'
+import os, plistlib, sys
+with open(os.path.join(sys.argv[1], "com.apple.universalaccess.plist"), "rb") as f:
+    ua = plistlib.load(f)
+assert ua["APIUsageLiveActivityHiddenClients"] == ["com.example.ClientApp", "com.example.SourceOnly"], ua
+PY
+echo "PASS: usage[].source extracted while targets and *allApps ignored"
+
+# 13. Malformed/empty JSON backup is rejected without touching preferences.
+BADBAK_DIR="${TMPDIR_FIXTURE}/badbak"
+mkdir -p "${BADBAK_DIR}"
+printf '{}\n' > "${BADBAK_DIR}/backup.json"
+/usr/bin/python3 - "${BADBAK_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"APIUsageLiveActivityHiddenClients": ["com.keep.Me"]}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({"NSStatusItem VisibleCC Item-0": True}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+BADBAK_UA_BEFORE="$(shasum -a 256 "${BADBAK_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
+if "${TARGET}" restore --fixture-dir "${BADBAK_DIR}" >/dev/null 2>&1; then
+    echo "FAIL: expected non-zero exit for empty {} backup" >&2
+    exit 1
+fi
+test -e "${BADBAK_DIR}/backup.json"
+test "${BADBAK_UA_BEFORE}" = "$(shasum -a 256 "${BADBAK_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
+echo "PASS: malformed {} backup rejected without mutating preferences"
+
+# 14. External client added after hide survives restore.
+EXT_DIR="${TMPDIR_FIXTURE}/ext"
+mkdir -p "${EXT_DIR}"
+/usr/bin/python3 - "${EXT_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+state = {"version": 1, "clients": [{"client": {"identityKey": "bundle:com.script.Added"}}]}
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"DisplayInUseState": plistlib.dumps(state, fmt=plistlib.FMT_BINARY), "APIUsageLiveActivityHiddenClients": ["com.pre.Existing"]}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+"${TARGET}" hide --fixture-dir "${EXT_DIR}" >/dev/null
+/usr/bin/python3 - "${EXT_DIR}" <<'PY'
+import os, plistlib, sys
+path = os.path.join(sys.argv[1], "com.apple.universalaccess.plist")
+with open(path, "rb") as f:
+    ua = plistlib.load(f)
+ua["APIUsageLiveActivityHiddenClients"].append("com.external.AddedLater")
+with open(path, "wb") as f:
+    plistlib.dump(ua, f, fmt=plistlib.FMT_BINARY)
+PY
+"${TARGET}" restore --fixture-dir "${EXT_DIR}" >/dev/null
+/usr/bin/python3 - "${EXT_DIR}" <<'PY'
+import os, plistlib, sys
+with open(os.path.join(sys.argv[1], "com.apple.universalaccess.plist"), "rb") as f:
+    ua = plistlib.load(f)
+assert ua["APIUsageLiveActivityHiddenClients"] == ["com.pre.Existing", "com.external.AddedLater"], ua
+PY
+echo "PASS: external client added after hide survives restore"
+
 echo "ALL TESTS PASSED"

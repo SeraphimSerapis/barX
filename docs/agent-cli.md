@@ -46,6 +46,7 @@ barx toggle
 | `barx config get` | `getConfig` | Print the active `BarXConfig` JSON. |
 | `barx config set <key> <value>` | `setConfig` | Update and persist one configuration key. |
 | `barx indicator <status\|hide\|restore>` | `indicator` | Inspect, hide, or restore the macOS Protection Override indicator. |
+| `barx restore-menubar` | (offline) | Restore BarX-managed Control Center hidden icons directly from `managed-hidden.json`. |
 | `barx schema` | `schema` | Print the machine-readable IPC schema (schema version `1`, works offline). |
 
 The wire protocol also defines `{"op":"ping"}`, which returns `{"type":"pong","version":"..."}`. It
@@ -119,7 +120,7 @@ Result `type` values and payload fields:
 | `result.type` | Fields |
 | --- | --- |
 | `pong` | `version` |
-| `status` | `status`: `version`, `isExpanded`, `includeAlwaysHidden`, `allowListAvailable`, `assertionActive`, `clockZoneActive`, `hideProtectionIndicator`, `visibleCount`, `hiddenCount`, `alwaysHiddenCount`, `socketPath` |
+| `status` | `status`: `version`, `isExpanded`, `includeAlwaysHidden`, `allowListAvailable`, `assertionActive`, `clockZoneActive`, `hideProtectionIndicator`, `visibleCount`, `hiddenCount`, `alwaysHiddenCount`, `socketPath`, `isTrusted`, `hidingBackend`, `needsMenuBarAccess` |
 | `items` | `items[]`: `bundleID`, `displayName`, `tier`, `isRunning`, `isApple`, `isSystemItem`, `systemItemID` (optional), `disallowedBySystemSettings`, `isOffScreenOrNotched` |
 | `updated` | `targets[]`, `tier` |
 | `revealed` | `target` |
@@ -147,4 +148,9 @@ Errors return `ok: false` with `error: { "code": "...", "message": "..." }`.
 * On startup, BarX connects to an existing socket path before unlinking it. If a live server
   answers, startup refuses to overwrite the socket. Only stale sockets (`ECONNREFUSED` or `ENOENT`)
   are unlinked.
-* Setting `ipcEnabled` to `false` disables the socket listener.
+* Setting `ipcEnabled` to `false` stops the listener, increments the server generation, shuts down
+  accepted client sockets, and rejects any in-flight request before dispatch.
+* **Same-UID threat model.** Any process running under your macOS user account can connect while IPC
+  is enabled and invoke BarX's granted permissions (including toggling menu bar visibility or hiding
+  the Protection Override indicator). Disable `ipcEnabled` when you do not need CLI or agent
+  automation.

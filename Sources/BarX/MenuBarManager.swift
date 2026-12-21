@@ -28,6 +28,8 @@ enum RevealError: LocalizedError {
     case ambiguous(String, matches: [String])
     case notRunning(String)
     case noMenuBarItem(String)
+    case cancelled(String)
+    case activationFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -39,6 +41,10 @@ enum RevealError: LocalizedError {
             return "\(name) is not currently running."
         case let .noMenuBarItem(name):
             return "\(name) has no accessible menu bar item right now."
+        case let .cancelled(name):
+            return "Reveal for \(name) was superseded or cancelled."
+        case let .activationFailed(name):
+            return "Could not activate the menu bar item for \(name)."
         }
     }
 }
@@ -52,6 +58,8 @@ final class MenuBarManager {
     private(set) var knownApps: [String: ManagedApp] = [:]
     private(set) var disallowedBySystemSettings: Set<String> = []
     private(set) var isTrusted = AXIsProcessTrusted()
+    private(set) var hidingBackend: HidingBackend
+    private(set) var hasMenuBarAccess = false
     private(set) var isExpanded = true
     private(set) var includeAlwaysHidden = false
     private(set) var isFloatingBarVisible = false
@@ -62,12 +70,23 @@ final class MenuBarManager {
     private(set) var ipcServerActive = false
     private(set) var ipcSocketPath: String = IPCTransport.defaultSocketPath
     private(set) var protectionStatus: ProtectionOverrideStatus
+    private(set) var toggleHotKeyRegistered = false
+    private(set) var searchHotKeyRegistered = false
 
     let canHide = MenuBarAllowList.isAvailable
     let protectionService = ProtectionOverrideService()
 
+    var needsMenuBarAccess: Bool {
+        hidingBackend == .controlCenter && !hasMenuBarAccess
+    }
+
+    var effectiveCanHide: Bool {
+        hidingBackend != .unavailable
+    }
+
     var onRequestToggleFloatingBar: (@MainActor (_ focusSearch: Bool) -> Void)?
     var onRequestCloseFloatingBar: (@MainActor () -> Void)?
+    var onNeedsIndicatorAccess: (@MainActor () -> Void)?
     var isPointerInsideFloatingBar: (@MainActor () -> Bool)?
 
     var managedThirdPartyApps: [ManagedApp] {
@@ -94,7 +113,7 @@ final class MenuBarManager {
     }
 
     var assertionActive: Bool {
-        token?.isValid == true
+        token?.isValid == true || !managedHiddenBundles.isEmpty
     }
 
     var appVersion: String {
@@ -102,6 +121,8 @@ final class MenuBarManager {
     }
 
     @ObservationIgnored private let configStore: BarXConfigStore
+    @ObservationIgnored private let managedHiddenStore: ManagedHiddenLedgerStore
+    @ObservationIgnored private var managedHiddenBundles: Set<String> = []
     @ObservationIgnored private var liveItemsByBundle: [String: [ScannedMenuBarItem]] = [:]
     @ObservationIgnored private var token: MenuBarAllowList.Token?
     @ObservationIgnored private var generation = 0
@@ -121,9 +142,24 @@ final class MenuBarManager {
 
     private let log = Logger(subsystem: "dev.messerschmidt.barx", category: "MenuBar")
 
-    init(configStore: BarXConfigStore = BarXConfigStore()) {
+    init(
+        configStore: BarXConfigStore = BarXConfigStore(),
+        managedHiddenStore: ManagedHiddenLedgerStore = ManagedHiddenLedgerStore()
+    ) {
         self.configStore = configStore
+        self.managedHiddenStore = managedHiddenStore
         self.config = configStore.load()
+        let isMacOS27_4OrNewer = ProcessInfo.processInfo.isOperatingSystemAtLeast(
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 4, patchVersion: 0)
+        )
+        if isMacOS27_4OrNewer {
+            self.hidingBackend = .controlCenter
+        } else if MenuBarAllowList.isAvailable {
+            self.hidingBackend = .assessmentMode
+        } else {
+            self.hidingBackend = .unavailable
+        }
+        self.hasMenuBarAccess = protectionService.hasControlCenterAccess
         self.protectionStatus = protectionService.status()
     }
 
@@ -131,19 +167,34 @@ final class MenuBarManager {
 
     func start() async {
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
+        managedHiddenBundles = managedHiddenStore.load()
+        hasMenuBarAccess = protectionService.hasControlCenterAccess
         observeSystemEvents()
         setupHotKeys()
         setupClockZoneMonitor()
         syncIPCServer()
 
-        if config.hideProtectionIndicator {
-            if case let .success(updated) = protectionService.hide() {
-                protectionStatus = updated
+        // Crash recovery: restore any leftover BarX-hidden Control Center entries before applying fresh state.
+        if hidingBackend == .controlCenter && !managedHiddenBundles.isEmpty {
+            if hasMenuBarAccess {
+                restoreAllManagedHiddenSync()
             } else {
-                protectionStatus = protectionService.status()
+                statusMessage = "\(managedHiddenBundles.count) icon(s) hidden in a previous session are waiting for Control Center access to restore. Click Allow Menu Bar Access... or run 'barx restore-menubar'."
+            }
+        }
+
+        if config.hideProtectionIndicator {
+            switch await protectionService.hideAsync() {
+            case let .success(updated):
+                protectionStatus = updated
+            case let .failure(error):
+                config.hideProtectionIndicator = false
+                persistConfig()
+                statusMessage = error.localizedDescription
+                protectionStatus = await protectionService.statusAsync()
             }
         } else {
-            protectionStatus = protectionService.status()
+            protectionStatus = await protectionService.statusAsync()
         }
 
         if !isTrusted {
@@ -199,6 +250,9 @@ final class MenuBarManager {
         appObservers.removeAll()
 
         releaseAssertion()
+        if !managedHiddenBundles.isEmpty {
+            restoreAllManagedHiddenSync()
+        }
         isExpanded = true
         includeAlwaysHidden = false
         clockZoneActive = false
@@ -211,8 +265,138 @@ final class MenuBarManager {
         isTrusted = AXIsProcessTrustedWithOptions(options)
     }
 
-    func refreshProtectionStatus() {
+    /// Triggers the system Accessibility prompt (registers BarX in macOS Settings if absent)
+    /// and opens the System Settings pane directly, since macOS 27 suppresses repeat prompts.
+    func openAccessibilitySettings() {
+        requestAccessibility()
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @discardableResult
+    func requestMenuBarAccess() -> Bool {
+        _ = protectionService.requestAccess(for: .controlCenter)
+        hasMenuBarAccess = protectionService.hasControlCenterAccess
         protectionStatus = protectionService.status()
+        if hasMenuBarAccess {
+            if !managedHiddenBundles.isEmpty {
+                restoreAllManagedHiddenSync()
+            }
+            statusMessage = nil
+            Task {
+                await rescan()
+                await collapse()
+            }
+        }
+        return hasMenuBarAccess
+    }
+
+    private func refreshTrustState() {
+        let nowTrusted = AXIsProcessTrusted()
+        let becameTrusted = !isTrusted && nowTrusted
+        let hadMenuBarAccess = hasMenuBarAccess
+        isTrusted = nowTrusted
+        hasMenuBarAccess = protectionService.hasControlCenterAccess
+        let becameMenuBarAccessible = !hadMenuBarAccess && hasMenuBarAccess
+        Task { @MainActor [weak self] in
+            self?.protectionStatus = await self?.protectionService.statusAsync() ?? self!.protectionStatus
+        }
+        if becameMenuBarAccessible && !managedHiddenBundles.isEmpty {
+            restoreAllManagedHiddenSync()
+        }
+        if becameTrusted || becameMenuBarAccessible {
+            trustPollTask?.cancel()
+            trustPollTask = nil
+            Task {
+                await rescan()
+                await collapse()
+            }
+        }
+    }
+
+    func refreshProtectionStatus() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.protectionStatus = await self.protectionService.statusAsync()
+        }
+    }
+
+    func openFullDiskAccessSettings() {
+        protectionService.openFullDiskAccessSettings()
+    }
+
+    func setProtectionIndicatorHidden(_ hidden: Bool) {
+        config.hideProtectionIndicator = hidden
+        persistConfig()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.applyProtectionIndicatorChange(hidden: hidden, navigateOnDenied: true)
+        }
+    }
+
+    @discardableResult
+    func restoreProtectionIndicator() async -> Result<ProtectionOverrideStatus, Error> {
+        let result = await protectionService.restoreAsync()
+        switch result {
+        case let .success(updated):
+            protectionStatus = updated
+            config.hideProtectionIndicator = false
+            persistConfig()
+            statusMessage = nil
+            if !isExpanded || !includeAlwaysHidden {
+                await applyAllowList()
+            }
+        case let .failure(error):
+            statusMessage = error.localizedDescription
+            protectionStatus = await protectionService.statusAsync()
+        }
+        return result
+    }
+
+    private func applyProtectionIndicatorChange(hidden: Bool, navigateOnDenied: Bool) async -> String? {
+        if hidden {
+            switch await protectionService.hideAsync() {
+            case let .success(updated):
+                protectionStatus = updated
+                config.hideProtectionIndicator = true
+                persistConfig()
+                statusMessage = nil
+                if !isExpanded || !includeAlwaysHidden {
+                    await applyAllowList()
+                }
+                return nil
+            case let .failure(error):
+                config.hideProtectionIndicator = false
+                persistConfig()
+                statusMessage = error.localizedDescription
+                protectionStatus = await protectionService.statusAsync()
+                if navigateOnDenied, case ProtectionOverrideError.universalAccessWriteDenied = error {
+                    onNeedsIndicatorAccess?()
+                }
+                return error.localizedDescription
+            }
+        } else {
+            switch await protectionService.restoreAsync() {
+            case let .success(updated):
+                protectionStatus = updated
+                config.hideProtectionIndicator = false
+                persistConfig()
+                statusMessage = nil
+                if !isExpanded || !includeAlwaysHidden {
+                    await applyAllowList()
+                }
+                return nil
+            case let .failure(error):
+                statusMessage = error.localizedDescription
+                protectionStatus = await protectionService.statusAsync()
+                return error.localizedDescription
+            }
+        }
+    }
+
+    func toggleProtectionIndicator() {
+        setProtectionIndicatorHidden(!config.hideProtectionIndicator)
     }
 
     // MARK: - Config Mutations
@@ -230,34 +414,27 @@ final class MenuBarManager {
 
         if config.toggleHotKey != previous.toggleHotKey || config.searchHotKey != previous.searchHotKey {
             globalHotKey?.update(toggle: config.toggleHotKey, search: config.searchHotKey)
+            syncHotKeyRegistrationFlags()
         }
 
         if config.ipcEnabled != previous.ipcEnabled {
             syncIPCServer()
         }
 
-        if config.hideProtectionIndicator != previous.hideProtectionIndicator {
-            if config.hideProtectionIndicator {
-                switch protectionService.hide() {
-                case let .success(updated):
-                    protectionStatus = updated
-                case let .failure(error):
-                    statusMessage = error.localizedDescription
-                    protectionStatus = protectionService.status()
-                }
-            } else {
-                switch protectionService.restore() {
-                case let .success(updated):
-                    protectionStatus = updated
-                case let .failure(error):
-                    statusMessage = error.localizedDescription
-                    protectionStatus = protectionService.status()
-                }
+        let indicatorChanged = config.hideProtectionIndicator != previous.hideProtectionIndicator
+        if indicatorChanged {
+            let target = config.hideProtectionIndicator
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.applyProtectionIndicatorChange(hidden: target, navigateOnDenied: true)
             }
         }
 
         rebuildKnownApps()
-        if !isExpanded {
+        let visibilityChanged = config.appRules != previous.appRules
+            || config.defaultVisibility != previous.defaultVisibility
+            || config.hiddenSystemItems != previous.hiddenSystemItems
+        if visibilityChanged && !indicatorChanged && (!isExpanded || !includeAlwaysHidden) {
             Task { await applyAllowList() }
         }
     }
@@ -268,19 +445,23 @@ final class MenuBarManager {
         config.appRules[bundleID] = tier
         persistConfig()
         rebuildKnownApps()
-        if !isExpanded {
+        if !isExpanded || !includeAlwaysHidden {
             Task { await applyAllowList() }
         }
     }
 
     func setSystemItemHidden(_ item: SystemItemID, hidden: Bool) {
+        guard hidingBackend == .assessmentMode else {
+            statusMessage = "Hiding system items is only supported on the macOS 27.0-27.3 assessment-mode backend."
+            return
+        }
         if hidden {
             config.hiddenSystemItems.insert(item.rawValue)
         } else {
             config.hiddenSystemItems.remove(item.rawValue)
         }
         persistConfig()
-        if !isExpanded {
+        if !isExpanded || !includeAlwaysHidden {
             Task { await applyAllowList() }
         }
     }
@@ -320,7 +501,9 @@ final class MenuBarManager {
         isExpanded = true
         self.includeAlwaysHidden = includeAlwaysHidden
 
-        if includeAlwaysHidden || (config.appRules.values.allSatisfy { $0 != .alwaysHidden } && config.hiddenSystemItems.isEmpty) {
+        if hidingBackend == .controlCenter {
+            await applyAllowList()
+        } else if includeAlwaysHidden || (!AllowListPlanner.hasAnyAlwaysHiddenPolicy(config: config) && config.hiddenSystemItems.isEmpty) {
             releaseAssertion()
         } else {
             await applyAllowList()
@@ -336,14 +519,18 @@ final class MenuBarManager {
         revealTask = nil
         clickThroughBundleID = nil
         clickThroughExclusive = false
-        isExpanded = false
-        includeAlwaysHidden = false
 
-        guard isTrusted, canHide else {
+        guard effectiveCanHide && (hidingBackend == .controlCenter || isTrusted) else {
+            isExpanded = true
+            includeAlwaysHidden = false
             rebuildKnownApps()
             return
         }
-        if token == nil {
+
+        isExpanded = false
+        includeAlwaysHidden = false
+
+        if hidingBackend == .controlCenter || token == nil {
             await rescan()
         }
         await applyAllowList()
@@ -353,13 +540,44 @@ final class MenuBarManager {
 
     func rescan() async {
         isTrusted = AXIsProcessTrusted()
-        disallowedBySystemSettings = MenuBarInventory.readDisallowedBundleIDs()
+        hasMenuBarAccess = protectionService.hasControlCenterAccess
+        if let trackedData = protectionService.readControlCenterTrackedData(),
+           let disallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData) {
+            disallowedBySystemSettings = disallowed.subtracting(managedHiddenBundles)
+        } else {
+            disallowedBySystemSettings = MenuBarInventory.readDisallowedBundleIDs().subtracting(managedHiddenBundles)
+        }
 
         if isTrusted {
             let scanned = await MenuBarInventory.scan()
             liveItemsByBundle = Dictionary(grouping: scanned, by: \.bundleID)
         }
+        if config.hideProtectionIndicator {
+            let currentProtection = await protectionService.statusAsync()
+            let hasUnhiddenClient = currentProtection.activeClients.contains { client in
+                currentProtection.liveActivityHiddenByClient[client.id] != true
+            }
+            if hasUnhiddenClient {
+                switch await protectionService.hideAsync() {
+                case let .success(updated):
+                    protectionStatus = updated
+                case let .failure(error):
+                    protectionStatus = await protectionService.statusAsync()
+                    if case ProtectionOverrideError.universalAccessWriteDenied = error {
+                        config.hideProtectionIndicator = false
+                        persistConfig()
+                        statusMessage = error.localizedDescription
+                    }
+                }
+            } else {
+                protectionStatus = currentProtection
+            }
+        }
         rebuildKnownApps()
+    }
+
+    private static func isEmbeddedHelper(_ app: NSRunningApplication) -> Bool {
+        app.bundleURL?.path.contains(".app/Contents/") == true
     }
 
     private func rebuildKnownApps() {
@@ -367,6 +585,11 @@ final class MenuBarManager {
         var runningByBundle: [String: NSRunningApplication] = [:]
         for app in running {
             guard let id = app.bundleIdentifier, !id.isEmpty else { continue }
+            let hasLive = !(liveItemsByBundle[id]?.isEmpty ?? true)
+            let hasRule = config.appRules[id] != nil
+            if Self.isEmbeddedHelper(app) && !hasLive && !hasRule {
+                continue
+            }
             if runningByBundle[id] == nil {
                 runningByBundle[id] = app
             }
@@ -399,7 +622,8 @@ final class MenuBarManager {
             let lastFrame = firstLive?.frame ?? prev?.lastFrame
             let offScreen: Bool
             if let frame = firstLive?.frame {
-                offScreen = Layout.isLikelyOffScreenOrNotched(frame, menuBarBounds: MenuBarInventory.menuBarBounds(for: CGPoint(x: frame.midX, y: frame.midY)))
+                let (bounds, notchRect) = MenuBarInventory.menuBarBoundsAndNotch(for: CGPoint(x: frame.midX, y: frame.midY))
+                offScreen = Layout.isLikelyOffScreenOrNotched(frame, menuBarBounds: bounds, notchRect: notchRect)
             } else {
                 offScreen = false
             }
@@ -420,7 +644,7 @@ final class MenuBarManager {
                 isApple: isApple,
                 isOwnApp: isOwnApp,
                 hasLiveItem: !liveItems.isEmpty,
-                livePID: runningApp?.processIdentifier ?? firstLive?.pid,
+                livePID: firstLive?.pid ?? runningApp?.processIdentifier,
                 liveKeys: liveItems.map(\.key),
                 lastFrame: lastFrame,
                 isOffScreenOrNotched: offScreen,
@@ -464,50 +688,61 @@ final class MenuBarManager {
         let wasRestricted = !isExpanded || assertionActive
         let baselineOverlays = OpenMenuWatcher.overlayWindowIDs(of: pid)
 
-        // Step 1: Temporarily allow the target in the allow-list.
-        if wasRestricted && canHide {
+        // Step 1: Temporarily allow the target in the active hiding backend.
+        if wasRestricted && effectiveCanHide {
             clickThroughBundleID = resolved.bundleID
             clickThroughExclusive = false
             await applyAllowList()
+            guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+                return .failure(.cancelled(resolved.appName))
+            }
         }
 
-        // Step 2: Poll up to 1.5s for a fresh on-screen drawn frame. Engage exclusive click-through if still notched/collapsed.
+        // Step 2: Poll for a fresh on-screen drawn frame. Engage exclusive click-through only on assessmentMode.
         var targetItem: ScannedMenuBarItem?
         let pollStart = ContinuousClock.now
+        let pollTimeout: Duration = hidingBackend == .controlCenter ? .milliseconds(2000) : .milliseconds(1500)
         var usedExclusive = false
 
         while !Task.isCancelled && activeRevealGen == revealGeneration {
             let scanned = await MenuBarInventory.scan(pid: pid, bundleID: resolved.bundleID, appName: resolved.appName)
-            if let first = scanned.first {
-                let bounds = MenuBarInventory.menuBarBounds(for: CGPoint(x: first.frame.midX, y: first.frame.midY))
-                if !Layout.isLikelyOffScreenOrNotched(first.frame, menuBarBounds: bounds) {
-                    targetItem = first
-                    break
-                }
+            guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+                return .failure(.cancelled(resolved.appName))
+            }
+            if let onScreen = scanned.first(where: { item in
+                let (bounds, notchRect) = MenuBarInventory.menuBarBoundsAndNotch(for: CGPoint(x: item.frame.midX, y: item.frame.midY))
+                return !Layout.isLikelyOffScreenOrNotched(item.frame, menuBarBounds: bounds, notchRect: notchRect)
+            }) {
+                targetItem = onScreen
+                break
+            } else if let first = scanned.first {
                 targetItem = first
             }
 
             let elapsed = ContinuousClock.now - pollStart
-            if elapsed >= .milliseconds(600) && !usedExclusive && wasRestricted && canHide {
+            if hidingBackend == .assessmentMode && elapsed >= .milliseconds(600) && !usedExclusive && wasRestricted && effectiveCanHide {
                 usedExclusive = true
                 clickThroughExclusive = true
                 await applyAllowList()
+                guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+                    return .failure(.cancelled(resolved.appName))
+                }
             }
-            if elapsed >= .milliseconds(1500) {
+            if elapsed >= pollTimeout {
                 break
             }
             try? await Task.sleep(for: .milliseconds(100))
         }
 
-        guard activeRevealGen == revealGeneration else {
-            return .success(resolved.bundleID)
+        guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+            return .failure(.cancelled(resolved.appName))
         }
 
         // Never use stale cached coordinates if the app exited or has no live item.
         guard let item = targetItem, let runningApp = NSRunningApplication(processIdentifier: pid), !runningApp.isTerminated else {
             clickThroughBundleID = nil
             clickThroughExclusive = false
-            if wasRestricted && canHide {
+            if wasRestricted && effectiveCanHide {
                 await applyAllowList()
             }
             let err = RevealError.noMenuBarItem(resolved.appName)
@@ -517,17 +752,35 @@ final class MenuBarManager {
 
         // Step 3: Press via AX off the main thread.
         let pressed = await MenuBarInventory.press(pid: pid, key: item.key)
+        guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+            return .failure(.cancelled(resolved.appName))
+        }
 
         // Step 4: Last resort synthetic click ONLY on a fresh, valid, on-screen frame.
+        var activated = pressed
         if !pressed {
-            let bounds = MenuBarInventory.menuBarBounds(for: CGPoint(x: item.frame.midX, y: item.frame.midY))
-            if !Layout.isLikelyOffScreenOrNotched(item.frame, menuBarBounds: bounds) {
-                await PointerEvents.click(at: CGPoint(x: item.frame.midX, y: item.frame.midY))
+            let (bounds, notchRect) = MenuBarInventory.menuBarBoundsAndNotch(for: CGPoint(x: item.frame.midX, y: item.frame.midY))
+            if !Layout.isLikelyOffScreenOrNotched(item.frame, menuBarBounds: bounds, notchRect: notchRect) {
+                activated = await PointerEvents.click(at: CGPoint(x: item.frame.midX, y: item.frame.midY))
+                guard !Task.isCancelled, activeRevealGen == revealGeneration else {
+                    return .failure(.cancelled(resolved.appName))
+                }
             }
         }
 
-        // Step 5: Watch for menu close, then restore the normal allow-list.
-        if wasRestricted && canHide {
+        guard activated else {
+            clickThroughBundleID = nil
+            clickThroughExclusive = false
+            if wasRestricted && effectiveCanHide {
+                await applyAllowList()
+            }
+            let err = RevealError.activationFailed(resolved.appName)
+            statusMessage = err.localizedDescription
+            return .failure(err)
+        }
+
+        // Step 5: Watch for menu close, then restore the normal hiding state.
+        if wasRestricted && effectiveCanHide {
             revealTask = Task { [weak self] in
                 await OpenMenuWatcher.waitUntilClosed(pid: pid, ignoring: baselineOverlays)
                 guard !Task.isCancelled, let self, self.revealGeneration == activeRevealGen else { return }
@@ -544,6 +797,12 @@ final class MenuBarManager {
         return .success(resolved.bundleID)
     }
 
+    private static func isBundleIDLike(_ value: String) -> Bool {
+        guard !value.contains(where: \.isWhitespace) else { return false }
+        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count >= 2 && parts.allSatisfy { !$0.isEmpty }
+    }
+
     func resolveTarget(_ query: String) -> Result<ManagedApp, RevealError> {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return .failure(.notFound(query)) }
@@ -553,8 +812,16 @@ final class MenuBarManager {
         if let exactBundle = candidates.first(where: { $0.bundleID.lowercased() == lowered }) {
             return .success(exactBundle)
         }
-        if let exactName = candidates.first(where: { $0.appName.lowercased() == lowered }) {
-            return .success(exactName)
+        let exactNameMatches = candidates.filter { $0.appName.lowercased() == lowered }
+        if exactNameMatches.count == 1, let match = exactNameMatches.first {
+            return .success(match)
+        }
+        if exactNameMatches.count > 1 {
+            return .failure(.ambiguous(query, matches: exactNameMatches.map(\.bundleID)))
+        }
+        // Do not fuzzily reroute dotted bundle IDs onto unrelated running apps.
+        if Self.isBundleIDLike(needle) {
+            return .failure(.notFound(query))
         }
         let substringMatches = candidates.filter {
             $0.appName.lowercased().contains(lowered) || $0.bundleID.lowercased().contains(lowered)
@@ -578,7 +845,15 @@ final class MenuBarManager {
     }
 
     private func applyAllowList() async {
-        guard canHide else { return }
+        switch hidingBackend {
+        case .unavailable:
+            return
+        case .controlCenter:
+            await applyControlCenterVisibility()
+            return
+        case .assessmentMode:
+            break
+        }
 
         let descriptors = buildRunningAppDescriptors()
         let presentation = BarPresentationState(
@@ -618,11 +893,148 @@ final class MenuBarManager {
         } catch {
             // Generation guard prevents a stale failed activation from clobbering a newer valid state.
             guard currentGen == generation else { return }
-            log.error("Allow-list activation failed: \(error.localizedDescription, privacy: .public)")
+            let message = error.localizedDescription
+            log.error("Allow-list activation failed: \(message, privacy: .public)")
             releaseAssertion()
+            if message.contains("VisibilityRestrictionError") || message.contains("missing entitlement") {
+                log.notice("Falling back to Control Center hiding backend after assessment-mode rejection.")
+                hidingBackend = .controlCenter
+                hasMenuBarAccess = protectionService.hasControlCenterAccess
+                setupClockZoneMonitor()
+                await applyControlCenterVisibility()
+                return
+            }
             isExpanded = true
             includeAlwaysHidden = false
-            statusMessage = "Could not hide icons: \(error.localizedDescription)"
+            statusMessage = "Could not hide icons: \(message)"
+        }
+    }
+
+    private func desiredControlCenterHiddenBundles() -> Set<String> {
+        let ownBundleID = Bundle.main.bundleIdentifier
+        var hidden = Set<String>()
+        for app in managedThirdPartyApps {
+            guard app.bundleID != ownBundleID else { continue }
+            if app.bundleID == clickThroughBundleID { continue }
+            let hasExplicitRule = config.appRules[app.bundleID] != nil
+            let isAlreadyManaged = managedHiddenBundles.contains(app.bundleID)
+            let eligible = hasExplicitRule
+                ? (app.isRunning || app.hasLiveItem || isAlreadyManaged)
+                : (app.hasLiveItem || isAlreadyManaged)
+            guard eligible else { continue }
+            if isExpanded {
+                if !includeAlwaysHidden && app.tier == .alwaysHidden {
+                    hidden.insert(app.bundleID)
+                }
+            } else if app.tier == .hidden || app.tier == .alwaysHidden {
+                hidden.insert(app.bundleID)
+            }
+        }
+        return hidden
+    }
+
+    private func applyControlCenterVisibility() async {
+        guard let trackedData = protectionService.readControlCenterTrackedData() else {
+            hasMenuBarAccess = false
+            isExpanded = true
+            includeAlwaysHidden = false
+            statusMessage = "Menu Bar preferences access is required on macOS 27.4 to hide icons. Click Allow Menu Bar Access... to grant it."
+            return
+        }
+        guard let currentDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData) else {
+            statusMessage = "Control Center trackedApplications plist has an unexpected format; refusing to modify it."
+            return
+        }
+
+        let desiredHidden = desiredControlCenterHiddenBundles()
+        let (updates, nextManaged) = AllowListPlanner.controlCenterUpdates(
+            desiredHidden: desiredHidden,
+            previouslyManagedHidden: managedHiddenBundles,
+            currentTrackedDisallowed: currentDisallowed
+        )
+
+        if updates.isEmpty {
+            if managedHiddenBundles != nextManaged {
+                managedHiddenBundles = nextManaged
+                if nextManaged.isEmpty {
+                    managedHiddenStore.clear()
+                } else {
+                    try? managedHiddenStore.save(nextManaged)
+                }
+            }
+            hasMenuBarAccess = true
+            disallowedBySystemSettings = currentDisallowed.subtracting(managedHiddenBundles)
+            rebuildKnownApps()
+            return
+        }
+
+        // Persist the UNION of previous and proposed managed sets BEFORE modifying Control Center.
+        // Abort if the ledger cannot be persisted so no restriction can ever become unrecoverable.
+        let inflight = managedHiddenBundles.union(nextManaged)
+        do {
+            try managedHiddenStore.save(inflight)
+        } catch {
+            statusMessage = "Could not persist recovery ledger: \(error.localizedDescription). Refusing to modify Menu Bar preferences."
+            return
+        }
+
+        guard let updatedData = ControlCenterAllowlist.updatingTrackedData(trackedData, updates: updates) else {
+            managedHiddenBundles = inflight
+            statusMessage = "Control Center trackedApplications plist could not be serialized; refusing to modify it."
+            return
+        }
+
+        let expectedStates = updates.mapValues { Optional($0) }
+        guard protectionService.writeControlCenterTrackedData(updatedData, expectedStates: expectedStates) else {
+            managedHiddenBundles = inflight
+            hasMenuBarAccess = protectionService.hasControlCenterAccess
+            statusMessage = "Could not verify write to Control Center Menu Bar preferences. Click Allow Menu Bar Access... to check permissions."
+            return
+        }
+
+        managedHiddenBundles = nextManaged
+        if nextManaged.isEmpty {
+            managedHiddenStore.clear()
+        } else {
+            try? managedHiddenStore.save(nextManaged)
+        }
+        hasMenuBarAccess = true
+        statusMessage = nil
+        let refreshedDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: updatedData) ?? currentDisallowed
+        disallowedBySystemSettings = refreshedDisallowed.subtracting(managedHiddenBundles)
+        rebuildKnownApps()
+    }
+
+    private func restoreAllManagedHiddenSync() {
+        guard !managedHiddenBundles.isEmpty else {
+            managedHiddenStore.clear()
+            return
+        }
+        guard let trackedData = protectionService.readControlCenterTrackedData(),
+              let currentDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData)
+        else {
+            return
+        }
+        let (updates, nextManaged) = AllowListPlanner.controlCenterUpdates(
+            desiredHidden: [],
+            previouslyManagedHidden: managedHiddenBundles,
+            currentTrackedDisallowed: currentDisallowed
+        )
+        if updates.isEmpty {
+            managedHiddenBundles = nextManaged
+            managedHiddenStore.clear()
+            return
+        }
+        guard let updatedData = ControlCenterAllowlist.updatingTrackedData(trackedData, updates: updates) else {
+            log.error("Failed to serialize Control Center trackedApplications during recovery; keeping ledger.")
+            return
+        }
+        let expectedStates = updates.mapValues { Optional($0) }
+        if protectionService.writeControlCenterTrackedData(updatedData, expectedStates: expectedStates) {
+            managedHiddenBundles = nextManaged
+            managedHiddenStore.clear()
+            disallowedBySystemSettings = (ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: updatedData) ?? currentDisallowed)
+                .subtracting(managedHiddenBundles)
         }
     }
 
@@ -671,10 +1083,10 @@ final class MenuBarManager {
         clockExitTask?.cancel()
         clockExitTask = nil
 
-        guard config.clockZoneFixEnabled else {
+        guard config.clockZoneFixEnabled && hidingBackend == .assessmentMode else {
             if clockZoneActive {
                 clockZoneActive = false
-                if !isExpanded {
+                if !isExpanded || (!includeAlwaysHidden && AllowListPlanner.hasAnyAlwaysHiddenPolicy(config: config)) || !config.hiddenSystemItems.isEmpty {
                     Task { await applyAllowList() }
                 }
             }
@@ -704,7 +1116,7 @@ final class MenuBarManager {
                 self.clockExitTask = nil
                 guard self.clockZoneActive else { return }
                 self.clockZoneActive = false
-                if !self.isExpanded || self.config.appRules.values.contains(.alwaysHidden) || !self.config.hiddenSystemItems.isEmpty {
+                if !self.isExpanded || (!self.includeAlwaysHidden && AllowListPlanner.hasAnyAlwaysHiddenPolicy(config: self.config)) || !self.config.hiddenSystemItems.isEmpty {
                     await self.applyAllowList()
                 }
             }
@@ -725,14 +1137,14 @@ final class MenuBarManager {
                 guard !Task.isCancelled, let self else { return }
                 guard self.isExpanded, !self.isFloatingBarVisible else { return }
 
-                if self.isPointerOverBarOrMenuBar() {
+                if self.revealTask != nil || self.isPointerOverBarOrMenuBar() {
                     remaining = delay
                 } else {
                     remaining -= step
                 }
             }
             guard !Task.isCancelled, let self else { return }
-            if self.isExpanded && !self.isFloatingBarVisible {
+            if self.isExpanded && !self.isFloatingBarVisible && self.revealTask == nil {
                 await self.collapse()
             }
         }
@@ -772,6 +1184,7 @@ final class MenuBarManager {
                 self.onRequestToggleFloatingBar?(true)
             }
         }
+        syncHotKeyRegistrationFlags()
     }
 
     // MARK: - Workspace & Screen Observers
@@ -812,6 +1225,17 @@ final class MenuBarManager {
             }
         }
         appObservers.append(screenObserver)
+
+        let activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshTrustState()
+            }
+        }
+        appObservers.append(activeObserver)
     }
 
     private func scheduleRefresh() {
@@ -863,7 +1287,15 @@ final class MenuBarManager {
         }
     }
 
+    private func syncHotKeyRegistrationFlags() {
+        toggleHotKeyRegistered = globalHotKey?.toggleRegistered == true
+        searchHotKeyRegistered = globalHotKey?.searchRegistered == true
+    }
+
     private func handleIPCRequest(_ request: IPCRequest) async -> IPCResponse {
+        guard config.ipcEnabled && ipcServer != nil else {
+            return .failure(id: request.id, code: "ipc_disabled", message: "BarX IPC server is disabled.")
+        }
         switch request.command {
         case .ping:
             return .success(id: request.id, result: .pong(version: appVersion))
@@ -873,14 +1305,17 @@ final class MenuBarManager {
                 version: appVersion,
                 isExpanded: isExpanded,
                 includeAlwaysHidden: includeAlwaysHidden,
-                allowListAvailable: canHide,
+                allowListAvailable: effectiveCanHide,
                 assertionActive: assertionActive,
                 clockZoneActive: clockZoneActive,
                 hideProtectionIndicator: config.hideProtectionIndicator,
                 visibleCount: visibleApps.count,
                 hiddenCount: hiddenApps.count,
                 alwaysHiddenCount: alwaysHiddenApps.count,
-                socketPath: ipcSocketPath
+                socketPath: ipcSocketPath,
+                isTrusted: isTrusted,
+                hidingBackend: hidingBackend,
+                needsMenuBarAccess: needsMenuBarAccess
             )
             return .success(id: request.id, result: .status(payload))
 
@@ -901,51 +1336,67 @@ final class MenuBarManager {
                     isOffScreenOrNotched: app.isOffScreenOrNotched
                 )
             }
-            // Include managed system items if not restricted to running third-party only.
-            let sysItems: [(SystemItemID, String)] = [
-                (.clock, "Clock"),
-                (.sound, "Sound"),
-                (.wifi, "Wi-Fi"),
-                (.controlCenter, "Control Center"),
-            ]
-            for (sysID, name) in sysItems {
-                let effectiveTier: VisibilityTier = config.hiddenSystemItems.contains(sysID.rawValue) ? .hidden : .visible
-                if let tier, effectiveTier != tier { continue }
-                items.append(
-                    IPCItemPayload(
-                        bundleID: "system:\(sysID.rawValue)",
-                        displayName: name,
-                        tier: effectiveTier,
-                        isRunning: true,
-                        isApple: true,
-                        isSystemItem: true,
-                        systemItemID: sysID.rawValue,
-                        disallowedBySystemSettings: false,
-                        isOffScreenOrNotched: false
+            if !runningOnly {
+                let sysItems: [(SystemItemID, String)] = [
+                    (.clock, "Clock"),
+                    (.sound, "Sound"),
+                    (.wifi, "Wi-Fi"),
+                    (.controlCenter, "Control Center"),
+                ]
+                for (sysID, name) in sysItems {
+                    let effectiveTier: VisibilityTier = (hidingBackend == .assessmentMode && config.hiddenSystemItems.contains(sysID.rawValue)) ? .hidden : .visible
+                    if let tier, effectiveTier != tier { continue }
+                    items.append(
+                        IPCItemPayload(
+                            bundleID: "system:\(sysID.rawValue)",
+                            displayName: name,
+                            tier: effectiveTier,
+                            isRunning: true,
+                            isApple: true,
+                            isSystemItem: true,
+                            systemItemID: sysID.rawValue,
+                            disallowedBySystemSettings: false,
+                            isOffScreenOrNotched: false
+                        )
                     )
-                )
+                }
             }
             return .success(id: request.id, result: .items(items))
 
         case let .setVisibility(targets, tier):
-            var updated: [String] = []
+            // Validate all targets before mutating any rule.
+            var resolvedIDs: [String] = []
             var errors: [String] = []
             for rawTarget in targets {
-                if let resolved = try? resolveTarget(rawTarget).get() {
-                    setVisibility(bundleID: resolved.bundleID, tier: tier)
-                    updated.append(resolved.bundleID)
-                } else if rawTarget.contains(".") {
-                    // Allow configuring rules for apps not currently running by bundle ID.
-                    setVisibility(bundleID: rawTarget, tier: tier)
-                    updated.append(rawTarget)
-                } else {
-                    errors.append("Unknown target '\(rawTarget)'")
+                switch resolveTarget(rawTarget) {
+                case let .success(resolved):
+                    resolvedIDs.append(resolved.bundleID)
+                case let .failure(error):
+                    if case .notFound = error, Self.isBundleIDLike(rawTarget) {
+                        resolvedIDs.append(rawTarget)
+                    } else {
+                        errors.append(error.localizedDescription)
+                    }
                 }
             }
-            if !errors.isEmpty && updated.isEmpty {
-                return .failure(id: request.id, code: "target_not_found", message: errors.joined(separator: "; "))
+            guard errors.isEmpty else {
+                return .failure(id: request.id, code: "target_error", message: errors.joined(separator: "; "))
             }
-            return .success(id: request.id, result: .updated(targets: updated, tier: tier))
+            for id in resolvedIDs {
+                config.appRules[id] = tier
+            }
+            if let saveErr = persistConfig() {
+                return .failure(id: request.id, code: "persist_failed", message: saveErr)
+            }
+            statusMessage = nil
+            rebuildKnownApps()
+            if !isExpanded || !includeAlwaysHidden {
+                await applyAllowList()
+            }
+            if let statusErr = statusMessage {
+                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            }
+            return .success(id: request.id, result: .updated(targets: resolvedIDs, tier: tier))
 
         case let .reveal(target):
             switch await reveal(target) {
@@ -957,21 +1408,30 @@ final class MenuBarManager {
 
         case let .expand(includeAll):
             await expand(includeAlwaysHidden: includeAll)
+            if let statusErr = statusMessage {
+                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
         case .collapse:
             await collapse()
+            if let statusErr = statusMessage {
+                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
         case let .toggle(includeAll):
             await toggle(includeAlwaysHidden: includeAll)
+            if let statusErr = statusMessage {
+                return .failure(id: request.id, code: "apply_failed", message: statusErr)
+            }
             return .success(id: request.id, result: .state(isExpanded: isExpanded, includeAlwaysHidden: includeAlwaysHidden))
 
         case .getConfig:
             return .success(id: request.id, result: .config(config))
 
         case let .setConfig(key, value):
-            if let errorMessage = applyConfigValue(key: key, value: value) {
+            if let errorMessage = await applyConfigValue(key: key, value: value) {
                 return .failure(id: request.id, code: "invalid_config", message: errorMessage)
             }
             return .success(id: request.id, result: .config(config))
@@ -979,26 +1439,27 @@ final class MenuBarManager {
         case let .indicator(action):
             switch action {
             case .status:
-                refreshProtectionStatus()
-                return .success(id: request.id, result: .indicator(protectionStatus.toIPCPayload))
+                let current = await protectionService.statusAsync()
+                protectionStatus = current
+                return .success(id: request.id, result: .indicator(current.toIPCPayload))
             case .hide:
-                switch protectionService.hide() {
+                switch await protectionService.hideAsync() {
                 case let .success(updated):
                     protectionStatus = updated
                     config.hideProtectionIndicator = true
                     persistConfig()
-                    if !isExpanded { await applyAllowList() }
+                    if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
                     return .success(id: request.id, result: .indicator(updated.toIPCPayload))
                 case let .failure(error):
                     return .failure(id: request.id, code: "indicator_failed", message: error.localizedDescription)
                 }
             case .restore:
-                switch protectionService.restore() {
+                switch await protectionService.restoreAsync() {
                 case let .success(updated):
                     protectionStatus = updated
                     config.hideProtectionIndicator = false
                     persistConfig()
-                    if !isExpanded { await applyAllowList() }
+                    if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
                     return .success(id: request.id, result: .indicator(updated.toIPCPayload))
                 case let .failure(error):
                     return .failure(id: request.id, code: "indicator_failed", message: error.localizedDescription)
@@ -1010,7 +1471,7 @@ final class MenuBarManager {
         }
     }
 
-    private func applyConfigValue(key: String, value: String) -> String? {
+    private func applyConfigValue(key: String, value: String) async -> String? {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
 
         func parseBool(_ s: String) -> Bool? {
@@ -1026,13 +1487,21 @@ final class MenuBarManager {
             guard let tier = VisibilityTier(rawValue: trimmed) else {
                 return "Invalid defaultVisibility '\(value)'. Expected visible, hidden, or always-hidden."
             }
-            updateConfig { $0.defaultVisibility = tier }
-            return nil
+            config.defaultVisibility = tier
+            if let err = persistConfig() { return err }
+            rebuildKnownApps()
+            if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
+            return statusMessage
 
         case "hiddenSystemItems":
             if trimmed.isEmpty {
-                updateConfig { $0.hiddenSystemItems = [] }
+                config.hiddenSystemItems = []
+                if let err = persistConfig() { return err }
+                if hidingBackend == .assessmentMode && (!isExpanded || !includeAlwaysHidden) { await applyAllowList() }
                 return nil
+            }
+            guard hidingBackend == .assessmentMode else {
+                return "hiddenSystemItems is only supported on the macOS 27.0-27.3 assessment-mode backend."
             }
             var ids = Set<Int>()
             for part in trimmed.split(separator: ",") {
@@ -1041,76 +1510,85 @@ final class MenuBarManager {
                 }
                 ids.insert(id)
             }
-            updateConfig { $0.hiddenSystemItems = ids }
-            return nil
+            config.hiddenSystemItems = ids
+            if let err = persistConfig() { return err }
+            if !isExpanded || !includeAlwaysHidden { await applyAllowList() }
+            return statusMessage
 
         case "revealMode":
             guard let mode = RevealMode(rawValue: trimmed) else {
                 return "Invalid revealMode '\(value)'. Expected floating-bar or inline-expand."
             }
-            updateConfig { $0.revealMode = mode }
-            return nil
+            config.revealMode = mode
+            return persistConfig()
 
         case "autoRehideSeconds":
             guard let seconds = Double(trimmed), seconds >= 0, seconds <= 300 else {
                 return "Invalid autoRehideSeconds '\(value)'. Expected a number between 0 and 300."
             }
-            updateConfig { $0.autoRehideSeconds = seconds }
-            return nil
+            config.autoRehideSeconds = seconds
+            return persistConfig()
 
         case "hoverToReveal":
             guard let flag = parseBool(trimmed) else {
                 return "Invalid hoverToReveal '\(value)'. Expected true or false."
             }
-            updateConfig { $0.hoverToReveal = flag }
-            return nil
+            config.hoverToReveal = flag
+            return persistConfig()
 
         case "clockZoneFixEnabled":
             guard let flag = parseBool(trimmed) else {
                 return "Invalid clockZoneFixEnabled '\(value)'. Expected true or false."
             }
-            updateConfig { $0.clockZoneFixEnabled = flag }
-            return nil
+            config.clockZoneFixEnabled = flag
+            setupClockZoneMonitor()
+            return persistConfig()
 
         case "clockZoneWidth":
             guard let width = Double(trimmed), width >= 140, width <= 360 else {
                 return "Invalid clockZoneWidth '\(value)'. Expected a number between 140 and 360."
             }
-            updateConfig { $0.clockZoneWidth = width }
-            return nil
+            config.clockZoneWidth = width
+            clockZoneMonitor?.updateConfiguredWidth(width)
+            return persistConfig()
 
         case "hideProtectionIndicator":
             guard let flag = parseBool(trimmed) else {
                 return "Invalid hideProtectionIndicator '\(value)'. Expected true or false."
             }
-            updateConfig { $0.hideProtectionIndicator = flag }
-            return nil
+            return await applyProtectionIndicatorChange(hidden: flag, navigateOnDenied: false)
 
         case "ipcEnabled":
             guard let flag = parseBool(trimmed) else {
                 return "Invalid ipcEnabled '\(value)'. Expected true or false."
             }
-            updateConfig { $0.ipcEnabled = flag }
-            return nil
+            config.ipcEnabled = flag
+            let err = persistConfig()
+            syncIPCServer()
+            return err
 
         case "iconStyle":
             guard let style = StatusIconStyle(rawValue: trimmed) else {
                 return "Invalid iconStyle '\(value)'. Expected ellipsis, chevron, dots, or slider."
             }
-            updateConfig { $0.iconStyle = style }
-            return nil
+            config.iconStyle = style
+            return persistConfig()
 
         default:
             return "Unknown config key '\(key)'."
         }
     }
 
-    private func persistConfig() {
+    @discardableResult
+    private func persistConfig() -> String? {
         do {
             try configStore.save(config)
+            return nil
         } catch {
             log.error("Failed to save config: \(error.localizedDescription, privacy: .public)")
-            statusMessage = "Could not save settings: \(error.localizedDescription)"
+            let message = "Could not save settings: \(error.localizedDescription)"
+            statusMessage = message
+            return message
         }
     }
 

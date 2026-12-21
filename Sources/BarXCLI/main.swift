@@ -44,6 +44,7 @@ private func printHelp() {
       expand [--all]                         Expand hidden items (--all includes always-hidden)
       collapse                               Collapse back to visible items
       toggle [--all]                         Toggle expanded/collapsed state
+      restore-menubar                        Restore BarX-hidden Control Center icons (offline)
       config get                             Show current configuration
       config set <key> <value>               Update a configuration key
       indicator <status|hide|restore>        Manage Protection Override indicator
@@ -198,6 +199,10 @@ private func buildCommand(from parsed: ParsedCLI) -> Result<IPCCommand, CLIUsage
         guard rest.isEmpty else { return .failure(CLIUsageError("'toggle' takes no positional arguments")) }
         return .success(.toggle(includeAlwaysHidden: parsed.includeAll))
 
+    case "restore-menubar":
+        guard rest.isEmpty else { return .failure(CLIUsageError("'restore-menubar' takes no arguments")) }
+        return .success(.ping) // Handled offline before connecting.
+
     case "config":
         guard let sub = rest.first else {
             return .failure(CLIUsageError("Usage: barx config <get|set <key> <value>>"))
@@ -236,6 +241,11 @@ private func printHumanResult(_ result: IPCResult) {
     case let .status(status):
         print("BarX \(status.version)")
         print("  state:              \(status.isExpanded ? (status.includeAlwaysHidden ? "expanded (all)" : "expanded") : "collapsed")")
+        print("  backend:            \(status.hidingBackend.rawValue)")
+        print("  trusted:            \(status.isTrusted ? "yes" : "no")")
+        if status.needsMenuBarAccess {
+            print("  menu bar access:    required (grant in BarX Settings)")
+        }
         print("  allow-list API:     \(status.allowListAvailable ? "available" : "unavailable")")
         print("  assertion active:   \(status.assertionActive ? "yes" : "no")")
         print("  clock zone active:  \(status.clockZoneActive ? "yes" : "no")")
@@ -335,6 +345,70 @@ case let .failure(error):
     fail(error.message, code: "usage_error", exitCode: ExitCode.usage, json: parsed.json)
 }
 
+// Offline recovery command: restores BarX-managed Control Center entries directly from the ledger.
+if parsed.positionals.first == "restore-menubar" {
+    let store = ManagedHiddenLedgerStore()
+    let ledger = store.load()
+    if ledger.isEmpty {
+        print("No BarX-managed hidden icons in ledger.")
+        exit(ExitCode.ok)
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let domainPath = home.appendingPathComponent("Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter").path
+    let plistURL = URL(fileURLWithPath: domainPath + ".plist")
+    let cfDomain = domainPath as CFString
+    let cfKey = "trackedApplications" as CFString
+
+    CFPreferencesSynchronize(cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    var currentData = CFPreferencesCopyValue(cfKey, cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Data
+    if currentData == nil,
+       let raw = try? Data(contentsOf: plistURL),
+       let plist = try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil) as? [String: Any] {
+        currentData = plist["trackedApplications"] as? Data
+    }
+    guard let trackedData = currentData else {
+        fail("Could not read Control Center trackedApplications. Grant terminal access to Control Center preferences or restore in System Settings > Menu Bar.", code: "control_center_unreadable", exitCode: ExitCode.serverError, json: parsed.json)
+    }
+    let updates = Dictionary(uniqueKeysWithValues: ledger.map { ($0, true) })
+    guard let updatedData = ControlCenterAllowlist.updatingTrackedData(trackedData, updates: updates) else {
+        fail("Control Center trackedApplications plist has an unexpected format; refusing to modify it.", code: "malformed_tracked_data", exitCode: ExitCode.serverError, json: parsed.json)
+    }
+    CFPreferencesSetValue(cfKey, updatedData as CFData, cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+    guard CFPreferencesSynchronize(cfDomain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) else {
+        fail("Could not write Control Center trackedApplications.", code: "write_failed", exitCode: ExitCode.serverError, json: parsed.json)
+    }
+    // Verify via fresh `defaults export` before clearing the ledger.
+    let proc = Process()
+    proc.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+    proc.arguments = ["export", domainPath, "-"]
+    let pipe = Pipe()
+    proc.standardOutput = pipe
+    proc.standardError = FileHandle.nullDevice
+    do {
+        try proc.run()
+    } catch {
+        fail("Could not verify restored Control Center state: \(error.localizedDescription)", code: "verify_failed", exitCode: ExitCode.serverError, json: parsed.json)
+    }
+    let exported = pipe.fileHandleForReading.readDataToEndOfFile()
+    proc.waitUntilExit()
+    guard proc.terminationStatus == 0,
+          let plist = try? PropertyListSerialization.propertyList(from: exported, options: [], format: nil) as? [String: Any],
+          let verifiedData = plist["trackedApplications"] as? Data,
+          ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: verifiedData) != nil,
+          ledger.allSatisfy({ ControlCenterAllowlist.isBundleAllowed(fromTrackedData: verifiedData, bundleID: $0) == true })
+    else {
+        fail("Control Center restore could not be verified; keeping recovery ledger intact.", code: "verify_failed", exitCode: ExitCode.serverError, json: parsed.json)
+    }
+    store.clear()
+    let restored = ledger.sorted()
+    if parsed.json {
+        emitJSON(.success(result: .updated(targets: restored, tier: .visible)))
+    } else {
+        print("Restored \(restored.count) icon(s): \(restored.joined(separator: ", "))")
+    }
+    exit(ExitCode.ok)
+}
+
 // Offline command: never requires BarX.app to be running.
 if case .schema = command {
     let payload = IPCProtocol.makeSchema(defaultSocketPath: parsed.socketPath)
@@ -347,13 +421,28 @@ if case .schema = command {
     exit(ExitCode.ok)
 }
 
-let client = LocalIPCClient(socketPath: parsed.socketPath)
+let timeoutSeconds: Int
+switch command {
+case .list, .reveal, .indicator:
+    timeoutSeconds = 15
+default:
+    timeoutSeconds = IPCTransport.ioTimeoutSeconds
+}
+
+let client = LocalIPCClient(socketPath: parsed.socketPath, timeoutSeconds: timeoutSeconds)
 let response: IPCResponse
 do {
     response = try client.send(IPCRequest(id: UUID().uuidString, command: command))
 } catch let err as IPCTransportError {
-    let hint = "Is BarX.app running with IPC enabled? (socket: \(parsed.socketPath))"
-    fail("\(err.localizedDescription). \(hint)", code: "socket_unreachable", exitCode: ExitCode.unreachable, json: parsed.json)
+    switch err {
+    case .socketUnavailable:
+        let hint = "Is BarX.app running with IPC enabled? (socket: \(parsed.socketPath))"
+        fail("\(err.localizedDescription). \(hint)", code: "socket_unreachable", exitCode: ExitCode.unreachable, json: parsed.json)
+    case .systemError(_, let code) where code == EAGAIN || code == EWOULDBLOCK || code == ETIMEDOUT:
+        fail("Timed out waiting for BarX response after \(timeoutSeconds)s. The command may still be running.", code: "timeout", exitCode: ExitCode.unreachable, json: parsed.json)
+    default:
+        fail(err.localizedDescription, code: "transport_error", exitCode: ExitCode.unreachable, json: parsed.json)
+    }
 } catch {
     fail(error.localizedDescription, code: "transport_error", exitCode: ExitCode.unreachable, json: parsed.json)
 }

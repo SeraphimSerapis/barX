@@ -25,9 +25,12 @@ AX_VISUAL_BUNDLE = "com.apple.accessibility.AXVisualSupportAgent"
 AX_VISIBLE_KEY = "NSStatusItem VisibleCC Item-0"
 
 CC_TRACKED_KEY = "trackedApplications"
-CC_DOMAIN_LIVE = os.path.expanduser(
-    "~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences/group.com.apple.controlcenter"
+CC_PREFS_DIR_LIVE = os.path.expanduser(
+    "~/Library/Group Containers/group.com.apple.controlcenter/Library/Preferences"
 )
+CC_PLIST_LIVE = os.path.join(CC_PREFS_DIR_LIVE, "group.com.apple.controlcenter.plist")
+CC_DOMAIN_LIVE = os.path.join(CC_PREFS_DIR_LIVE, "group.com.apple.controlcenter")
+UA_PLIST_LIVE = os.path.expanduser("~/Library/Preferences/com.apple.universalaccess.plist")
 DEFAULT_BACKUP_PATH = os.path.expanduser("~/.config/hide-ax-indicator/backup.json")
 
 LIVE_ACTIVITY_NOTIFY = b"com.apple.accessibility.api-usage.live-activity-hidden-clients.changed"
@@ -35,13 +38,16 @@ LIVE_ACTIVITY_NOTIFY = b"com.apple.accessibility.api-usage.live-activity-hidden-
 K_CF_STRING_ENCODING_UTF8 = 0x08000100
 
 HINT_CC = (
-    'Hint: macOS blocked access to Control Center preferences. Accept the '
-    '"Allow data from other apps" prompt or grant Terminal access in '
-    "System Settings > Privacy & Security."
+    "Hint: macOS blocked access to Control Center preferences. "
+    "Run './scripts/hide-ax-indicator.sh grant' for scoped access (no Full Disk Access), "
+    "or grant your terminal app Full Disk Access in System Settings > Privacy & Security "
+    "and restart the terminal."
 )
 HINT_UA = (
-    "Hint: macOS blocked access to Universal Access preferences. Accept the "
-    "Terminal access prompt or check System Settings > Privacy & Security."
+    "Hint: macOS blocked access to Universal Access preferences. "
+    "Run './scripts/hide-ax-indicator.sh grant' for scoped access (no Full Disk Access), "
+    "or grant your terminal app Full Disk Access in System Settings > Privacy & Security "
+    "and restart the terminal."
 )
 
 
@@ -52,12 +58,13 @@ class IndicatorError(RuntimeError):
 
 
 def usage() -> str:
-    return """Usage: hide-ax-indicator.sh [hide|restore|status] [options]
+    return """Usage: hide-ax-indicator.sh [hide|restore|status|grant] [options]
 
 Commands:
   hide                 Hide the Protection Override pill and fallback icon (default).
   restore              Restore the original values saved in backup.json.
   status               Show current indicator visibility state (read-only).
+  grant                Request scoped macOS access to Control Center and Universal Access.
 
 Options:
   --bundle <id>        Add a client bundle ID or path to hide (repeatable).
@@ -116,19 +123,41 @@ def extract_clients_from_display_state(raw_value: Any) -> List[str]:
         return []
     if not isinstance(state, dict):
         return []
-    clients = state.get("clients")
-    if not isinstance(clients, list):
-        return []
     found: List[str] = []
-    for entry in clients:
-        if not isinstance(entry, dict):
-            continue
-        client = entry.get("client")
-        if not isinstance(client, dict):
-            continue
-        identity_key = client.get("identityKey")
-        if isinstance(identity_key, str) and identity_key.strip():
-            found.append(normalize_identity_key(identity_key))
+    clients = state.get("clients")
+    if isinstance(clients, list):
+        for entry in clients:
+            if not isinstance(entry, dict):
+                continue
+            client = entry.get("client")
+            if not isinstance(client, dict):
+                continue
+            identity_key = (
+                client.get("identityKey")
+                or client.get("clientID")
+                or client.get("bundleIdentifier")
+            )
+            if isinstance(identity_key, str) and identity_key.strip():
+                normalized = normalize_identity_key(identity_key.strip())
+                if normalized and normalized != "*allApps":
+                    found.append(normalized)
+    usage = state.get("usage")
+    if isinstance(usage, list):
+        for entry in usage:
+            if not isinstance(entry, dict):
+                continue
+            source = entry.get("source")
+            if not isinstance(source, dict):
+                continue
+            identity_key = (
+                source.get("identityKey")
+                or source.get("clientID")
+                or source.get("bundleIdentifier")
+            )
+            if isinstance(identity_key, str) and identity_key.strip():
+                normalized = normalize_identity_key(identity_key.strip())
+                if normalized and normalized != "*allApps":
+                    found.append(normalized)
     return dedupe_preserve_order(found)
 
 
@@ -289,26 +318,56 @@ def load_cf() -> Tuple[Any, Any, Any]:
     return cf, k_current_user, k_any_host
 
 
+def probe_file_read_direct(path: str) -> Tuple[Optional[Dict[str, Any]], Optional[OSError]]:
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        return None, exc
+    if not data:
+        return {}, None
+    try:
+        parsed = plistlib.loads(data)
+    except Exception:
+        return None, None
+    return (parsed if isinstance(parsed, dict) else None), None
+
+
+def probe_file_writable(path: str) -> bool:
+    try:
+        fd = os.open(path, os.O_RDWR)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
 def cf_read_cc_tracked() -> bytes:
+    # 1. Touch the plist directly first so macOS triggers the native
+    # "Allow data from other apps" prompt for this terminal when needed.
+    direct_plist, direct_err = probe_file_read_direct(CC_PLIST_LIVE)
+    direct_bytes: Optional[bytes] = None
+    if direct_plist is not None:
+        raw_direct = direct_plist.get(CC_TRACKED_KEY)
+        if isinstance(raw_direct, (bytes, bytearray)):
+            direct_bytes = bytes(raw_direct)
+
+    # 2. Synchronize and read through CFPreferences (coherency with cfprefsd).
     cf, k_current_user, k_any_host = load_cf()
     key_ref = cf.CFStringCreateWithCString(None, CC_TRACKED_KEY.encode("utf-8"), K_CF_STRING_ENCODING_UTF8)
     app_ref = cf.CFStringCreateWithCString(None, CC_DOMAIN_LIVE.encode("utf-8"), K_CF_STRING_ENCODING_UTF8)
     val_ref = None
+    cf_non_data = False
     try:
+        cf.CFPreferencesSynchronize(app_ref, k_current_user, k_any_host)
         val_ref = cf.CFPreferencesCopyValue(key_ref, app_ref, k_current_user, k_any_host)
-        if not val_ref:
-            raise IndicatorError(
-                "Could not read trackedApplications from group.com.apple.controlcenter.",
-                HINT_CC,
-            )
-        if cf.CFGetTypeID(val_ref) != cf.CFDataGetTypeID():
-            raise IndicatorError(
-                "Control Center trackedApplications is not CFData.",
-                HINT_CC,
-            )
-        length = cf.CFDataGetLength(val_ref)
-        ptr = cf.CFDataGetBytePtr(val_ref)
-        return ctypes.string_at(ptr, length)
+        if val_ref:
+            if cf.CFGetTypeID(val_ref) != cf.CFDataGetTypeID():
+                cf_non_data = True
+            else:
+                length = cf.CFDataGetLength(val_ref)
+                ptr = cf.CFDataGetBytePtr(val_ref)
+                return ctypes.string_at(ptr, length)
     finally:
         if val_ref:
             cf.CFRelease(val_ref)
@@ -316,6 +375,33 @@ def cf_read_cc_tracked() -> bytes:
             cf.CFRelease(key_ref)
         if app_ref:
             cf.CFRelease(app_ref)
+
+    if cf_non_data:
+        raise IndicatorError(
+            "Control Center trackedApplications is not CFData.",
+            HINT_CC,
+        )
+
+    # 3. Fresh subprocess fallback in case cfprefsd cached a pre-prompt denial.
+    proc = run_defaults(["export", CC_DOMAIN_LIVE, "-"])
+    if proc.returncode == 0 and proc.stdout:
+        try:
+            exported = plistlib.loads(proc.stdout)
+            if isinstance(exported, dict):
+                raw_exp = exported.get(CC_TRACKED_KEY)
+                if isinstance(raw_exp, (bytes, bytearray)):
+                    return bytes(raw_exp)
+        except Exception:
+            pass
+
+    if direct_bytes is not None:
+        return direct_bytes
+
+    detail = f" ({direct_err.strerror})" if direct_err and direct_err.strerror else ""
+    raise IndicatorError(
+        f"Could not read trackedApplications from group.com.apple.controlcenter{detail}.",
+        HINT_CC,
+    )
 
 
 def cf_write_cc_tracked(raw_bytes: bytes) -> None:
@@ -390,7 +476,28 @@ def run_defaults(args: List[str]) -> subprocess.CompletedProcess:
 
 def is_defaults_not_found(proc: subprocess.CompletedProcess) -> bool:
     msg = (proc.stderr or b"").decode("utf-8", "replace").lower()
-    return "not found" in msg or "does not exist" in msg
+    markers = (
+        "not found",
+        "could not find",
+        "cannot find",
+        "does not exist",
+        "no such key",
+        "doesn't exist",
+    )
+    return any(marker in msg for marker in markers)
+
+
+def is_defaults_permission_error(err: str) -> bool:
+    msg = err.lower()
+    markers = (
+        "permission denied",
+        "operation not permitted",
+        "could not write",
+        "unable to write",
+        "not authorized",
+        "access denied",
+    )
+    return any(marker in msg for marker in markers)
 
 
 def export_domain_live(domain: str, current_host: bool = False) -> Tuple[Dict[str, Any], bool]:
@@ -400,7 +507,7 @@ def export_domain_live(domain: str, current_host: bool = False) -> Tuple[Dict[st
         if is_defaults_not_found(proc):
             return {}, False
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        hint = HINT_UA if domain == UA_DOMAIN else None
+        hint = HINT_UA if domain == UA_DOMAIN and is_defaults_permission_error(err) else None
         raise IndicatorError(f"defaults export failed for {domain}: {err}", hint)
     if not proc.stdout:
         return {}, False
@@ -431,7 +538,7 @@ def write_defaults_key_live(domain: str, key: str, value: Any, current_host: boo
     proc = run_defaults(args)
     if proc.returncode != 0:
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        hint = HINT_UA if domain == UA_DOMAIN else None
+        hint = HINT_UA if domain == UA_DOMAIN and is_defaults_permission_error(err) else None
         raise IndicatorError(f"defaults write failed for {domain} {key}: {err}", hint)
 
 
@@ -440,7 +547,7 @@ def delete_defaults_key_live(domain: str, key: str, current_host: bool = False) 
     proc = run_defaults(prefix + ["delete", domain, key])
     if proc.returncode != 0 and not is_defaults_not_found(proc):
         err = (proc.stderr or b"").decode("utf-8", "replace").strip()
-        hint = HINT_UA if domain == UA_DOMAIN else None
+        hint = HINT_UA if domain == UA_DOMAIN and is_defaults_permission_error(err) else None
         raise IndicatorError(f"defaults delete failed for {domain} {key}: {err}", hint)
 
 
@@ -477,6 +584,8 @@ def read_all_state(paths: Dict[str, Optional[str]]) -> Dict[str, Any]:
             cc_dict = read_plist_file(paths["cc"])  # type: ignore[arg-type]
             cc_raw = cc_dict.get(CC_TRACKED_KEY)
         except IndicatorError as exc:
+            if exc.hint is None:
+                exc.hint = HINT_CC
             cc_error = exc
         return {
             "ua": ua,
@@ -518,12 +627,24 @@ def load_backup(path: str) -> Optional[Dict[str, Any]]:
         raise IndicatorError(f"Failed to read backup file {path}: {exc}")
     if not isinstance(data, dict):
         raise IndicatorError(f"Invalid backup file format: {path}")
+    if data.get("version") != 1 or data.get("mode") not in ("live", "fixture"):
+        raise IndicatorError(f"Unsupported or incomplete backup file: {path}")
+    required_sections = ("universalaccess", "axvisual_currenthost", "axvisual_anyhost", "controlcenter")
+    for section in required_sections:
+        if not isinstance(data.get(section), dict):
+            raise IndicatorError(f"Malformed backup file (missing section '{section}'): {path}")
+    if not isinstance(data["universalaccess"].get("had_hidden_clients"), bool):
+        raise IndicatorError(f"Malformed backup file (missing universalaccess.had_hidden_clients): {path}")
+    if not isinstance(data["axvisual_currenthost"].get("had_visible_cc"), bool):
+        raise IndicatorError(f"Malformed backup file (missing axvisual_currenthost.had_visible_cc): {path}")
+    if not isinstance(data["axvisual_anyhost"].get("had_visible_cc"), bool):
+        raise IndicatorError(f"Malformed backup file (missing axvisual_anyhost.had_visible_cc): {path}")
+    if not isinstance(data["controlcenter"].get("had_entry"), bool):
+        raise IndicatorError(f"Malformed backup file (missing controlcenter.had_entry): {path}")
     return data
 
 
-def save_backup_if_absent(path: str, snapshot: Dict[str, Any]) -> bool:
-    if os.path.exists(path):
-        return False
+def write_backup_atomic(path: str, snapshot: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, mode=0o700, exist_ok=True)
     fd, tmp_path = tempfile.mkstemp(prefix=".backup-", suffix=".json", dir=parent)
@@ -539,6 +660,12 @@ def save_backup_if_absent(path: str, snapshot: Dict[str, Any]) -> bool:
         except OSError:
             pass
         raise
+
+
+def save_backup_if_absent(path: str, snapshot: Dict[str, Any]) -> bool:
+    if os.path.exists(path):
+        return False
+    write_backup_atomic(path, snapshot)
     return True
 
 
@@ -619,15 +746,122 @@ def print_status_human(status: Dict[str, Any]) -> None:
     print(f"  Backup present: {status['hasBackup']}")
 
 
+def cmd_grant(paths: Dict[str, Optional[str]]) -> int:
+    if paths["mode"] == "fixture":
+        print("Fixture mode needs no macOS grant.")
+        return 0
+
+    def check_access() -> Tuple[bool, bool]:
+        # Touch files first so macOS can show the native App Data prompt.
+        cc_probe_path = CC_PLIST_LIVE if os.path.exists(CC_PLIST_LIVE) else CC_PREFS_DIR_LIVE
+        cc_read_ok = False
+        try:
+            fd = os.open(cc_probe_path, os.O_RDONLY)
+            os.close(fd)
+            cc_read_ok = True
+        except OSError:
+            cc_read_ok = False
+        cc_write_ok = probe_file_writable(CC_PLIST_LIVE) if os.path.exists(CC_PLIST_LIVE) else os.access(CC_PREFS_DIR_LIVE, os.W_OK)
+        ua_ok = probe_file_writable(UA_PLIST_LIVE) if os.path.exists(UA_PLIST_LIVE) else os.access(os.path.dirname(UA_PLIST_LIVE), os.W_OK)
+        return (cc_read_ok and cc_write_ok), ua_ok
+
+    cc_ok, ua_ok = check_access()
+    if cc_ok and ua_ok:
+        print("Access already granted for Control Center and Universal Access preferences.")
+        return 0
+
+    def open_panel_with_swift(is_directory: bool, target_path: str, prompt_text: str) -> bool:
+        swift_bin = "/usr/bin/swift"
+        if not os.path.exists(swift_bin):
+            return False
+        script = r"""
+import AppKit
+import Foundation
+
+let args = CommandLine.arguments
+let isDir = args[1] == "dir"
+let targetPath = args[2]
+let promptText = args[3]
+let targetURL = URL(fileURLWithPath: targetPath, isDirectory: isDir).standardizedFileURL
+
+NSApplication.shared.setActivationPolicy(.accessory)
+NSApplication.shared.activate(ignoringOtherApps: true)
+
+let panel = NSOpenPanel()
+panel.canChooseDirectories = isDir
+panel.canChooseFiles = !isDir
+panel.canCreateDirectories = false
+panel.allowsMultipleSelection = false
+panel.showsHiddenFiles = true
+panel.message = promptText
+panel.prompt = "Allow Access"
+if isDir {
+    panel.directoryURL = targetURL.deletingLastPathComponent()
+} else {
+    panel.directoryURL = targetURL.deletingLastPathComponent()
+    panel.nameFieldStringValue = targetURL.lastPathComponent
+}
+let resp = panel.runModal()
+guard resp == .OK, let selectedURL = panel.url else {
+    exit(2)
+}
+let normalizedSelected = selectedURL.standardizedFileURL.resolvingSymlinksInPath()
+let normalizedExpected = targetURL.resolvingSymlinksInPath()
+exit(normalizedSelected == normalizedExpected ? 0 : 3)
+"""
+        proc = subprocess.run([swift_bin, "-e", script, "dir" if is_directory else "file", target_path, prompt_text])
+        return proc.returncode == 0
+
+    def open_panel_with_osascript(is_directory: bool, target_path: str, prompt_text: str) -> bool:
+        osa_bin = "/usr/bin/osascript"
+        if not os.path.exists(osa_bin):
+            return False
+        default_dir = os.path.dirname(target_path)
+        escaped_prompt = prompt_text.replace("\\", "\\\\").replace('"', '\\"')
+        escaped_dir = default_dir.replace("\\", "\\\\").replace('"', '\\"')
+        verb = "choose folder" if is_directory else "choose file"
+        extra = " invisibles true" if not is_directory else ""
+        osa_script = f'{verb} with prompt "{escaped_prompt}" default location POSIX file "{escaped_dir}"{extra}'
+        proc = subprocess.run([osa_bin, "-e", osa_script], capture_output=True)
+        return proc.returncode == 0
+
+    def request_target(is_directory: bool, target_path: str, prompt_text: str) -> bool:
+        if os.path.exists("/usr/bin/swift"):
+            return open_panel_with_swift(is_directory, target_path, prompt_text)
+        return open_panel_with_osascript(is_directory, target_path, prompt_text)
+
+    if not cc_ok:
+        print("Requesting scoped access to Control Center Preferences folder...")
+        request_target(
+            True,
+            CC_PREFS_DIR_LIVE,
+            "Select the 'Preferences' folder inside group.com.apple.controlcenter to allow hiding the AXVisualSupportAgent icon.",
+        )
+
+    if not ua_ok:
+        print("Requesting scoped access to com.apple.universalaccess.plist...")
+        request_target(
+            False,
+            UA_PLIST_LIVE,
+            "Select com.apple.universalaccess.plist to allow hiding Protection Override Live Activities.",
+        )
+
+    cc_ok, ua_ok = check_access()
+    print(f"Control Center filesystem access: {'granted' if cc_ok else 'denied'}")
+    print(f"Universal Access filesystem access: {'granted' if ua_ok else 'denied'}")
+    if cc_ok and ua_ok:
+        print("Filesystem access is ready. Note: on macOS 27.4, cfprefsd may still require Full Disk Access for Universal Access writes.")
+        return 0
+    print(
+        "Hint: If macOS still denies access, grant your terminal app Full Disk Access in "
+        "System Settings > Privacy & Security, then restart the terminal.",
+        file=sys.stderr,
+    )
+    return 1
+
+
 def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run: bool) -> int:
     state = read_all_state(paths)
-    if state["cc_error"] is not None:
-        raise state["cc_error"]
-
-    # Validate Control Center plist BEFORE modifying anything or saving backup.
-    entries, had_tracked = validate_and_parse_tracked(state["cc_raw"], allow_missing=state["allow_missing_cc"])
-    assert entries is not None
-
     ua = state["ua"]
     detected = dedupe_preserve_order(
         extract_clients_from_display_state(ua.get(UA_DISPLAY_KEY)) + extra_bundles
@@ -636,7 +870,28 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
     existing_hidden = (
         dedupe_preserve_order([str(x) for x in existing_raw]) if isinstance(existing_raw, list) else []
     )
+    existing_norm_set = {normalize_identity_key(x) for x in existing_hidden}
+    newly_added = [cid for cid in detected if cid not in existing_norm_set]
     merged_hidden = dedupe_preserve_order(existing_hidden + detected)
+
+    if state["cc_error"] is not None:
+        err_msg = str(state["cc_error"])
+        is_malformed = err_msg.lower().startswith("malformed ")
+        if dry_run and not is_malformed:
+            print(f"[dry-run] mode={paths['mode']}")
+            print(f"[dry-run] detected clients ({len(detected)}): {', '.join(detected) if detected else 'none'}")
+            print(f"[dry-run] would set {UA_HIDDEN_KEY} ({len(merged_hidden)}): {', '.join(merged_hidden) if merged_hidden else 'unchanged'}")
+            print(f"[dry-run] would set {AX_VISUAL_BUNDLE} {AX_VISIBLE_KEY}=false in currentHost and anyHost")
+            print("[dry-run] Control Center trackedApplications: blocked by macOS privacy")
+            print(f"error: {err_msg}", file=sys.stderr)
+            if state["cc_error"].hint:
+                print(state["cc_error"].hint, file=sys.stderr)
+            return 1
+        raise state["cc_error"]
+
+    # Validate Control Center plist BEFORE modifying anything or saving backup.
+    entries, had_tracked = validate_and_parse_tracked(state["cc_raw"], allow_missing=state["allow_missing_cc"])
+    assert entries is not None
 
     ax_cur = state["ax_cur"]
     ax_any = state["ax_any"]
@@ -649,6 +904,7 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
         "universalaccess": {
             "had_hidden_clients": UA_HIDDEN_KEY in ua,
             "hidden_clients": [str(x) for x in existing_raw] if isinstance(existing_raw, list) else None,
+            "added_clients": newly_added,
         },
         "axvisual_currenthost": {
             "had_visible_cc": AX_VISIBLE_KEY in ax_cur,
@@ -687,7 +943,19 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
             print(f"[dry-run] would save backup to {backup_path}")
         return 0
 
-    backup_saved = save_backup_if_absent(paths["backup"], snapshot)  # type: ignore[arg-type]
+    backup_path = paths["backup"]
+    assert backup_path is not None
+    backup_saved = save_backup_if_absent(backup_path, snapshot)
+    if not backup_saved and newly_added:
+        existing_backup = load_backup(backup_path)
+        if existing_backup is not None:
+            ua_section = existing_backup["universalaccess"]
+            prev_added = ua_section.get("added_clients")
+            merged_added = dedupe_preserve_order(
+                ([str(x) for x in prev_added] if isinstance(prev_added, list) else []) + newly_added
+            )
+            ua_section["added_clients"] = merged_added
+            write_backup_atomic(backup_path, existing_backup)
 
     # Prepare updated trackedApplications (leaving all unrelated entries intact).
     updated_entries = clone_plist_value(entries)
@@ -726,19 +994,42 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
             persisted = set(normalize_identity_key(str(x)) for x in verify_raw) if isinstance(verify_raw, list) else set()
             if not set(merged_hidden).issubset(persisted):
                 write_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, merged_hidden, current_host=False)
+                verify_ua, _ = export_domain_live(UA_DOMAIN, current_host=False)
+                verify_raw = verify_ua.get(UA_HIDDEN_KEY)
+                persisted = set(normalize_identity_key(str(x)) for x in verify_raw) if isinstance(verify_raw, list) else set()
+                if not set(merged_hidden).issubset(persisted):
+                    raise IndicatorError(
+                        "macOS did not persist APIUsageLiveActivityHiddenClients changes.",
+                        HINT_UA,
+                    )
             post_darwin_notification(LIVE_ACTIVITY_NOTIFY)
 
         # 2. Hide fallback white AXVisualSupportAgent icon in both visibility scopes.
         write_defaults_key_live(AX_VISUAL_BUNDLE, AX_VISIBLE_KEY, False, current_host=True)
         write_defaults_key_live(AX_VISUAL_BUNDLE, AX_VISIBLE_KEY, False, current_host=False)
 
-        # 3. Update Control Center trackedApplications via CoreFoundation.
+        # 3. Update Control Center trackedApplications via CoreFoundation (re-read after bounce).
         if was_already_disallowed and idx is not None:
             bounce_entries = clone_plist_value(updated_entries)
             bounce_entries[idx + 1]["isAllowed"] = True
             cf_write_cc_tracked(plistlib.dumps(bounce_entries, fmt=plistlib.FMT_BINARY))
             time.sleep(0.4)
+            fresh_raw = cf_read_cc_tracked()
+            fresh_entries, _ = validate_and_parse_tracked(fresh_raw, allow_missing=False)
+            assert fresh_entries is not None
+            updated_entries = clone_plist_value(fresh_entries)
+            fresh_idx, _, _ = find_tracked_entry(updated_entries, AX_VISUAL_BUNDLE)
+            if fresh_idx is None:
+                updated_entries.insert(0, make_tracked_value_dict(AX_VISUAL_BUNDLE, False))
+                updated_entries.insert(0, make_bundle_key_dict(AX_VISUAL_BUNDLE))
+            else:
+                updated_entries[fresh_idx + 1]["isAllowed"] = False
         cf_write_cc_tracked(plistlib.dumps(updated_entries, fmt=plistlib.FMT_BINARY))
+        verify_cc_raw = cf_read_cc_tracked()
+        verify_cc_entries, _ = validate_and_parse_tracked(verify_cc_raw, allow_missing=False)
+        _, _, verify_val = find_tracked_entry(verify_cc_entries or [], AX_VISUAL_BUNDLE)
+        if verify_val is None or verify_val.get("isAllowed") is not False:
+            raise IndicatorError("Control Center did not persist AXVisualSupportAgent isAllowed=false.", HINT_CC)
 
     print("Live Activity pill hidden" if merged_hidden else "No Live Activity clients detected (fallback icon still hidden)")
     print("AXVisualSupportAgent icon removed")
@@ -806,7 +1097,27 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
 
     if paths["mode"] == "fixture":
         ua_new = dict(state["ua"])
-        if ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list):
+        current_raw = state["ua"].get(UA_HIDDEN_KEY)
+        current_ids = dedupe_preserve_order([str(x) for x in current_raw]) if isinstance(current_raw, list) else []
+        orig_ids = (
+            [str(x) for x in ua_bak["hidden_clients"]]
+            if ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list)
+            else []
+        )
+        added_raw = ua_bak.get("added_clients")
+        if isinstance(added_raw, list):
+            added_set = {normalize_identity_key(str(x)) for x in added_raw}
+            merged_restored = [x for x in current_ids if normalize_identity_key(x) not in added_set]
+            for x in orig_ids:
+                if x not in merged_restored:
+                    merged_restored.append(x)
+            if ua_bak.get("had_hidden_clients"):
+                ua_new[UA_HIDDEN_KEY] = merged_restored
+            elif merged_restored:
+                ua_new[UA_HIDDEN_KEY] = merged_restored
+            else:
+                ua_new.pop(UA_HIDDEN_KEY, None)
+        elif ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list):
             ua_new[UA_HIDDEN_KEY] = ua_bak["hidden_clients"]
         else:
             ua_new.pop(UA_HIDDEN_KEY, None)
@@ -840,18 +1151,38 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
             if ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list)
             else []
         )
-        restore_set = set(normalize_identity_key(x) for x in restore_ids)
+        added_raw = ua_bak.get("added_clients")
+        if isinstance(added_raw, list):
+            added_set = {normalize_identity_key(str(x)) for x in added_raw}
+            target_ids = [x for x in current_ids if normalize_identity_key(x) not in added_set]
+            for x in restore_ids:
+                if x not in target_ids:
+                    target_ids.append(x)
+            target_set = {normalize_identity_key(x) for x in target_ids}
+            unhide_ids = [x for x in current_ids if normalize_identity_key(x) in added_set and normalize_identity_key(x) not in target_set]
+        else:
+            target_ids = restore_ids
+            target_set = {normalize_identity_key(x) for x in target_ids}
+            unhide_ids = [x for x in current_ids if normalize_identity_key(x) not in target_set]
+
         if has_live_activity_setter():
-            for cid in current_ids:
-                if cid not in restore_set:
-                    call_live_activity_setter(cid, False)
-        if ua_bak.get("had_hidden_clients"):
-            if restore_ids:
-                write_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, restore_ids, current_host=False)
-            else:
-                write_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, [], current_host=False)
+            for cid in unhide_ids:
+                call_live_activity_setter(cid, False)
+            for cid in target_ids:
+                call_live_activity_setter(cid, True)
+
+        if target_ids:
+            write_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, target_ids, current_host=False)
+        elif ua_bak.get("had_hidden_clients"):
+            write_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, [], current_host=False)
         else:
             delete_defaults_key_live(UA_DOMAIN, UA_HIDDEN_KEY, current_host=False)
+
+        verify_ua, _ = export_domain_live(UA_DOMAIN, current_host=False)
+        verify_raw = verify_ua.get(UA_HIDDEN_KEY)
+        verify_set = {normalize_identity_key(str(x)) for x in verify_raw} if isinstance(verify_raw, list) else set()
+        if not target_set.issubset(verify_set) or any(normalize_identity_key(x) in verify_set for x in unhide_ids):
+            raise IndicatorError("macOS did not persist Universal Access restore; backup preserved.", HINT_UA)
         post_darwin_notification(LIVE_ACTIVITY_NOTIFY)
 
         if ax_cur_bak.get("had_visible_cc"):
@@ -875,6 +1206,15 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
             delete_defaults_key_live(AX_VISUAL_BUNDLE, AX_VISIBLE_KEY, current_host=False)
 
         cf_write_cc_tracked(plistlib.dumps(updated_entries, fmt=plistlib.FMT_BINARY))
+        verify_cc_raw = cf_read_cc_tracked()
+        verify_cc_entries, _ = validate_and_parse_tracked(verify_cc_raw, allow_missing=False)
+        _, _, verify_cc_val = find_tracked_entry(verify_cc_entries or [], AX_VISUAL_BUNDLE)
+        if cc_bak.get("had_entry"):
+            expected_allowed = cc_bak.get("entry_is_allowed")
+            if isinstance(expected_allowed, bool) and (verify_cc_val is None or verify_cc_val.get("isAllowed") is not expected_allowed):
+                raise IndicatorError("Control Center did not persist AXVisualSupportAgent restore; backup preserved.", HINT_CC)
+        elif verify_cc_val is not None:
+            raise IndicatorError("Control Center did not remove AXVisualSupportAgent entry; backup preserved.", HINT_CC)
 
     os.unlink(backup_path)
     print(f"Restored original settings and removed {backup_path}")
@@ -894,7 +1234,7 @@ def parse_args(argv: List[str]) -> Tuple[str, List[str], bool, bool, Optional[st
         if arg in ("-h", "--help"):
             print(usage(), end="")
             sys.exit(0)
-        if arg in ("hide", "restore", "status") and command is None:
+        if arg in ("hide", "restore", "status", "grant") and command is None:
             command = arg
         elif arg == "--dry-run":
             dry_run = True
@@ -942,6 +1282,8 @@ def main() -> int:
             return cmd_hide(paths, extra_bundles, dry_run)
         if command == "restore":
             return cmd_restore(paths, dry_run)
+        if command == "grant":
+            return cmd_grant(paths)
         raise IndicatorError(f"Unknown command: {command}")
     except IndicatorError as exc:
         print(f"error: {exc}", file=sys.stderr)

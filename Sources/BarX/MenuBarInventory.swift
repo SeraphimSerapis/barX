@@ -172,25 +172,59 @@ enum MenuBarInventory {
         }.value
     }
 
-    /// Union menu bar bounds in CG global coordinates (top-left origin) across connected displays.
+    /// Menu bar bounds and optional camera-housing notch rect in CG global coordinates (top-left origin).
     @MainActor
-    static func menuBarBounds(for point: CGPoint? = nil) -> CGRect {
-        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+    static func menuBarBoundsAndNotch(for point: CGPoint? = nil) -> (bounds: CGRect, notchRect: CGRect?) {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else {
+            return (CGRect(x: 0, y: 0, width: 1440, height: 38), nil)
+        }
+        let primaryHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? CGDisplayBounds(CGMainDisplayID()).height
-        let rects = NSScreen.screens.map { screen -> CGRect in
+
+        let entries: [(screen: NSScreen, screenRect: CGRect, barRect: CGRect)] = screens.map { screen in
             let frame = screen.frame
             let visible = screen.visibleFrame
             let cgMinY = primaryHeight - frame.maxY
             let height = max(24, frame.maxY - visible.maxY)
-            return CGRect(x: frame.minX, y: cgMinY, width: frame.width, height: max(height, 38))
+            let screenRect = CGRect(x: frame.minX, y: cgMinY, width: frame.width, height: frame.height)
+            let barRect = CGRect(x: frame.minX, y: cgMinY, width: frame.width, height: max(height, 38))
+            return (screen, screenRect, barRect)
         }
-        if let point, let match = rects.first(where: { $0.minX <= point.x && point.x <= $0.maxX }) {
-            return match
+
+        func notchRect(for screen: NSScreen, barRect: CGRect) -> CGRect? {
+            guard screen.safeAreaInsets.top > 0,
+                  let leftArea = screen.auxiliaryTopLeftArea,
+                  let rightArea = screen.auxiliaryTopRightArea,
+                  rightArea.minX > leftArea.maxX
+            else {
+                return nil
+            }
+            return CGRect(
+                x: leftArea.maxX,
+                y: barRect.minY,
+                width: rightArea.minX - leftArea.maxX,
+                height: max(screen.safeAreaInsets.top, barRect.height)
+            )
         }
-        if let first = rects.first {
-            return rects.dropFirst().reduce(first) { $0.union($1) }
+
+        if let point {
+            if let exact = entries.first(where: { $0.screenRect.contains(point) }) {
+                return (exact.barRect, notchRect(for: exact.screen, barRect: exact.barRect))
+            }
+            if let xMatch = entries.first(where: { $0.barRect.minX <= point.x && point.x <= $0.barRect.maxX }) {
+                return (xMatch.barRect, notchRect(for: xMatch.screen, barRect: xMatch.barRect))
+            }
         }
-        return CGRect(x: 0, y: 0, width: 1440, height: 38)
+
+        let unionBar = entries.dropFirst().reduce(entries[0].barRect) { $0.union($1.barRect) }
+        return (unionBar, nil)
+    }
+
+    /// Union menu bar bounds in CG global coordinates (top-left origin) across connected displays.
+    @MainActor
+    static func menuBarBounds(for point: CGPoint? = nil) -> CGRect {
+        menuBarBoundsAndNotch(for: point).bounds
     }
 
     private static func scanApp(_ target: AppScanTarget) -> [ScannedMenuBarItem] {
