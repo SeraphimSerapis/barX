@@ -47,7 +47,7 @@ barx toggle
 | `barx config get` | `getConfig` | Print the active `BarXConfig` JSON. |
 | `barx config set <key> <value>` | `setConfig` | Update and persist one configuration key. |
 | `barx indicator <status\|hide\|restore>` | `indicator` | Inspect, hide, or restore the macOS Protection Override indicator. |
-| `barx restore-menubar` | (offline) | Restore BarX-managed Control Center hidden icons directly from `managed-hidden.json`. Exits `0` with plain text if the ledger is missing or empty. |
+| `barx restore-menubar` | (offline) | Restore BarX-managed Control Center hidden icons directly from `managed-hidden.json`. Exits `0` if the ledger is missing or empty (emitting `updated` with empty `targets` when `--json` is set). |
 | `barx schema` | `schema` | Print the machine-readable IPC schema (schema version `1`, works offline). |
 
 The wire protocol also defines `{"op":"ping"}`, which returns `{"type":"pong","version":"..."}`. It
