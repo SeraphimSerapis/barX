@@ -425,6 +425,9 @@ public final class LocalIPCServer: @unchecked Sendable {
                 if code == EINTR {
                     continue
                 }
+                if (code == EMFILE || code == ENFILE || code == ENOBUFS || code == ENOMEM) && isGenerationActive(startGeneration) {
+                    usleep(50_000)
+                }
                 return
             }
 

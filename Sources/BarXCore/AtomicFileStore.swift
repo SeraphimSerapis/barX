@@ -14,9 +14,9 @@ enum AtomicFileStore {
            let existing = try? Data(contentsOf: url),
            existing == data {
             if enforceExistingDirectoryPermissions {
-                ensurePermissions(path: directory.path, mode: 0o700)
+                ensurePermissions(path: directory.path, mode: 0o700, followSymlinks: true)
             }
-            ensurePermissions(path: url.path, mode: 0o600)
+            ensurePermissions(path: url.path, mode: 0o600, followSymlinks: false)
             return
         }
 
@@ -27,9 +27,9 @@ enum AtomicFileStore {
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
             )
-            ensurePermissions(path: directory.path, mode: 0o700)
+            ensurePermissions(path: directory.path, mode: 0o700, followSymlinks: true)
         } else if enforceExistingDirectoryPermissions {
-            ensurePermissions(path: directory.path, mode: 0o700)
+            ensurePermissions(path: directory.path, mode: 0o700, followSymlinks: true)
         }
 
         let tmpURL = directory.appendingPathComponent(".\(url.lastPathComponent).tmp-\(UUID().uuidString)")
@@ -65,7 +65,7 @@ enum AtomicFileStore {
             if Darwin.rename(tmpURL.path, url.path) != 0 {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            ensurePermissions(path: url.path, mode: 0o600)
+            ensurePermissions(path: url.path, mode: 0o600, followSymlinks: false)
         } catch {
             if !closed {
                 _ = close(fd)
@@ -81,9 +81,14 @@ enum AtomicFileStore {
         return (st.st_mode & S_IFMT) == S_IFREG
     }
 
-    private static func ensurePermissions(path: String, mode: mode_t) {
+    private static func ensurePermissions(path: String, mode: mode_t, followSymlinks: Bool) {
         var st = stat()
-        if lstat(path, &st) == 0, (st.st_mode & 0o7777) == mode {
+        let rc = followSymlinks ? stat(path, &st) : lstat(path, &st)
+        guard rc == 0 else { return }
+        if !followSymlinks && (st.st_mode & S_IFMT) != S_IFREG {
+            return
+        }
+        if (st.st_mode & 0o7777) == mode {
             return
         }
         _ = chmod(path, mode)

@@ -33,6 +33,7 @@ Expected OS behavior:
 * Swift code: `swift test`
 * Indicator script: `./scripts/test-hide-ax-indicator.sh`
 * App bundle and signing: `./scripts/build-app.sh` (runs `codesign --verify --deep --strict build/BarX.app`)
+* Pre-push hook (replaces GitHub Actions): enable once with `git config core.hooksPath .githooks` (runs all three checks above in `.githooks/pre-push`)
 
 ## Safety & State Boundaries
 

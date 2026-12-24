@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Skip verification when the push only deletes remote refs.
+zero_oid="0000000000000000000000000000000000000000"
+has_update=0
+while read -r _local_ref local_sha _remote_ref _remote_sha; do
+    if [[ -n "${local_sha:-}" && "$local_sha" != "$zero_oid" ]]; then
+        has_update=1
+        break
+    fi
+done
+if [[ "$has_update" -eq 0 ]]; then
+    exit 0
+fi
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+echo "[pre-push] Running swift test..."
+swift test
+
+echo "[pre-push] Running hide-ax-indicator fixture tests..."
+./scripts/test-hide-ax-indicator.sh
+
+echo "[pre-push] Building and verifying debug BarX.app..."
+CONFIGURATION=debug ./scripts/build-app.sh

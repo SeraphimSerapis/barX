@@ -92,8 +92,10 @@ struct FloatingBarView: View {
             }
             clampSelection()
         }
-        .onChange(of: focusSearchToken) { _, _ in
-            isSearchFocused = true
+        .onChange(of: focusSearchToken) { _, newValue in
+            if newValue > 0 {
+                isSearchFocused = true
+            }
         }
         .onChange(of: searchText) { _, _ in
             selectedIndex = 0

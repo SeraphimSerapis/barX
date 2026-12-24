@@ -211,4 +211,37 @@ struct ConfigStoreTests {
         #expect(decodedPlist.autoRehideSeconds == BarXConfig().autoRehideSeconds)
         #expect(decodedPlist.clockZoneWidth == BarXConfig().clockZoneWidth)
     }
+
+    @Test func enforcesPermissionsThroughSymlinkedParentDirectory() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let realDir = dir.appendingPathComponent("real", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        #expect(chmod(realDir.path, 0o755) == 0)
+
+        let linkDir = dir.appendingPathComponent("link", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let configURL = linkDir.appendingPathComponent("config.json")
+        let store = BarXConfigStore(url: configURL)
+        let config = BarXConfig(autoRehideSeconds: 7)
+        try store.save(config)
+
+        var realDirStat = stat()
+        #expect(stat(realDir.path, &realDirStat) == 0)
+        #expect((realDirStat.st_mode & 0o7777) == 0o700)
+
+        var fileBefore = stat()
+        #expect(lstat(configURL.path, &fileBefore) == 0)
+        #expect((fileBefore.st_mode & 0o7777) == 0o600)
+
+        // Unchanged re-save through the symlink keeps inode and mtime intact.
+        try store.save(config)
+        var fileAfter = stat()
+        #expect(lstat(configURL.path, &fileAfter) == 0)
+        #expect(fileAfter.st_ino == fileBefore.st_ino)
+        #expect(fileAfter.st_mtimespec.tv_sec == fileBefore.st_mtimespec.tv_sec)
+        #expect(fileAfter.st_mtimespec.tv_nsec == fileBefore.st_mtimespec.tv_nsec)
+    }
 }

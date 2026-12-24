@@ -177,6 +177,13 @@ swift test
 CONFIGURATION=debug ./scripts/build-app.sh
 ```
 
+Enable the repo's pre-push checks once per clone (this project uses local pre-push checks instead
+of GitHub Actions):
+
+```sh
+git config core.hooksPath .githooks
+```
+
 `BarXCore` holds the visibility model, allow-list planner, Control Center plist parser, layout and
 fuzzy search helpers, and IPC transport with unit tests in `Tests/BarXCoreTests`. The `BarX` app
 target needs Accessibility access and `/Applications` to verify end to end.
