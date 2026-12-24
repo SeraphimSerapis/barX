@@ -342,9 +342,10 @@ public final class LocalIPCServer: @unchecked Sendable {
                 lock.lock()
                 let stopping = isStopping
                 lock.unlock()
-                if stopping || code == EBADF || code == EINVAL {
+                if stopping || code == EBADF || code == EINVAL || code == ENOTSOCK || code == EOPNOTSUPP {
                     return
                 }
+                usleep(50_000)
                 continue
             }
 

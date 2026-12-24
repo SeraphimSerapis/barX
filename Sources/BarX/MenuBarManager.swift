@@ -117,7 +117,7 @@ final class MenuBarManager {
     @ObservationIgnored private let managedHiddenStore: ManagedHiddenLedgerStore
     @ObservationIgnored private var managedHiddenBundles: Set<String> = []
     @ObservationIgnored private var ledgerCorruptionError: String?
-    @ObservationIgnored private var activeControlCenterApply: Task<String?, Never>?
+    @ObservationIgnored private let controlCenterApplyCoalescer = SerialAsyncCoalescer<String?>()
     @ObservationIgnored private var liveItemsByBundle: [String: [ScannedMenuBarItem]] = [:]
     @ObservationIgnored private var token: MenuBarAllowList.Token?
     @ObservationIgnored private var generation = 0
@@ -209,7 +209,7 @@ final class MenuBarManager {
             trustPollTask = Task { [weak self] in
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
-                    guard let self else { return }
+                    guard !Task.isCancelled, let self else { return }
                     if AXIsProcessTrusted() {
                         self.isTrusted = true
                         await self.rescan()
@@ -990,16 +990,10 @@ final class MenuBarManager {
 
     @discardableResult
     private func applyControlCenterVisibility() async -> String? {
-        while let existing = activeControlCenterApply {
-            _ = await existing.value
+        await controlCenterApplyCoalescer.run { [weak self] in
+            guard let self else { return nil }
+            return await self.applyControlCenterVisibilityOnce()
         }
-        let task = Task { @MainActor in
-            await self.applyControlCenterVisibilityOnce()
-        }
-        activeControlCenterApply = task
-        let result = await task.value
-        activeControlCenterApply = nil
-        return result
     }
 
     @discardableResult
@@ -1030,7 +1024,8 @@ final class MenuBarManager {
         )
 
         if updates.isEmpty {
-            if managedHiddenBundles != nextManaged {
+            let managedChanged = managedHiddenBundles != nextManaged
+            if managedChanged {
                 managedHiddenBundles = nextManaged
                 if nextManaged.isEmpty {
                     managedHiddenStore.clear()
@@ -1038,10 +1033,20 @@ final class MenuBarManager {
                     try? managedHiddenStore.save(nextManaged)
                 }
             }
-            hasMenuBarAccess = true
-            statusMessage = nil
-            disallowedBySystemSettings = currentDisallowed.subtracting(managedHiddenBundles)
-            rebuildKnownApps()
+            if !hasMenuBarAccess {
+                hasMenuBarAccess = true
+            }
+            if statusMessage != nil {
+                statusMessage = nil
+            }
+            let nextDisallowed = currentDisallowed.subtracting(managedHiddenBundles)
+            let disallowedChanged = disallowedBySystemSettings != nextDisallowed
+            if disallowedChanged {
+                disallowedBySystemSettings = nextDisallowed
+            }
+            if managedChanged || disallowedChanged {
+                rebuildKnownApps()
+            }
             return nil
         }
 
@@ -1078,10 +1083,17 @@ final class MenuBarManager {
         } else {
             try? managedHiddenStore.save(nextManaged)
         }
-        hasMenuBarAccess = true
-        statusMessage = nil
+        if !hasMenuBarAccess {
+            hasMenuBarAccess = true
+        }
+        if statusMessage != nil {
+            statusMessage = nil
+        }
         let refreshedDisallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: updatedData) ?? currentDisallowed
-        disallowedBySystemSettings = refreshedDisallowed.subtracting(managedHiddenBundles)
+        let nextDisallowed = refreshedDisallowed.subtracting(managedHiddenBundles)
+        if disallowedBySystemSettings != nextDisallowed {
+            disallowedBySystemSettings = nextDisallowed
+        }
         rebuildKnownApps()
         return nil
     }
@@ -1353,7 +1365,9 @@ final class MenuBarManager {
                     try? await Task.sleep(for: .seconds(delay))
                     guard !Task.isCancelled, let self else { return }
                     guard let running = NSRunningApplication(processIdentifier: pid), !running.isTerminated else {
-                        self.launchScanTasks[bundleID] = nil
+                        if !Task.isCancelled {
+                            self.launchScanTasks[bundleID] = nil
+                        }
                         return
                     }
                     if self.isTrusted {
@@ -1364,14 +1378,18 @@ final class MenuBarManager {
                         }
                     }
                     self.rebuildKnownApps()
-                    if self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
+                    let effectiveTier = self.config.appRules[bundleID] ?? self.config.defaultVisibility
+                    let affectsHiding = effectiveTier != .visible || self.managedHiddenBundles.contains(bundleID)
+                    if affectsHiding && self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
                         _ = await self.applyAllowList()
                     }
                     if !(self.liveItemsByBundle[bundleID]?.isEmpty ?? true) {
                         break
                     }
                 }
-                self?.launchScanTasks[bundleID] = nil
+                if !Task.isCancelled {
+                    self?.launchScanTasks[bundleID] = nil
+                }
             }
             return
         }
@@ -1380,6 +1398,21 @@ final class MenuBarManager {
     }
 
     private func handleApplicationTerminate(_ app: NSRunningApplication?) {
+        if let app {
+            let bundleID = app.bundleIdentifier ?? ""
+            if bundleID == Bundle.main.bundleIdentifier {
+                return
+            }
+            let isTrackedThirdParty = !bundleID.isEmpty && (
+                liveItemsByBundle[bundleID] != nil
+                    || managedHiddenBundles.contains(bundleID)
+                    || launchScanTasks[bundleID] != nil
+                    || config.appRules[bundleID] != nil
+            )
+            if !isTrackedThirdParty && (!MenuBarInventory.isGUIApp(app) || MenuBarInventory.isApple(bundleID)) {
+                return
+            }
+        }
         if let bundleID = app?.bundleIdentifier, !bundleID.isEmpty {
             launchScanTasks[bundleID]?.cancel()
             launchScanTasks[bundleID] = nil

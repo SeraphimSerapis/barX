@@ -9,9 +9,21 @@ final class ClockZoneMonitor {
     private static let maxZoneWidth: CGFloat = 360
     private static let clockMargin: CGFloat = 30
 
+    private struct ZoneBand {
+        let minX: CGFloat
+        let maxX: CGFloat
+        let minY: CGFloat
+        let maxY: CGFloat
+
+        func contains(_ point: CGPoint) -> Bool {
+            point.x >= minX && point.x <= maxX && point.y >= minY && point.y <= maxY
+        }
+    }
+
     private let onChange: @MainActor (Bool) -> Void
     private var configuredWidth: CGFloat
     private var measuredWidth: CGFloat?
+    private var cachedBands: [ZoneBand] = []
     private var isInside = false
     nonisolated(unsafe) private var globalMonitor: Any?
     nonisolated(unsafe) private var localMonitor: Any?
@@ -28,6 +40,7 @@ final class ClockZoneMonitor {
 
     func updateConfiguredWidth(_ width: Double) {
         configuredWidth = Self.clamp(CGFloat(width))
+        rebuildBands()
         evaluate(location: NSEvent.mouseLocation)
     }
 
@@ -44,6 +57,7 @@ final class ClockZoneMonitor {
             }
             return event
         }
+        rebuildBands()
         refreshClockWidth()
         evaluate(location: NSEvent.mouseLocation)
     }
@@ -51,6 +65,7 @@ final class ClockZoneMonitor {
     func stop() {
         measureTask?.cancel()
         measureTask = nil
+        cachedBands.removeAll()
         if let monitor = globalMonitor {
             NSEvent.removeMonitor(monitor)
             globalMonitor = nil
@@ -66,29 +81,39 @@ final class ClockZoneMonitor {
     }
 
     func refreshClockWidth() {
+        rebuildBands()
         measureTask?.cancel()
         measureTask = Task { [weak self] in
             let clockFrame = await MenuBarInventory.measureClockFrame()
             guard !Task.isCancelled, let self else { return }
             if let clockFrame {
                 self.measuredWidth = Self.clamp(clockFrame.width + Self.clockMargin)
+                self.rebuildBands()
             }
             self.evaluate(location: NSEvent.mouseLocation)
         }
     }
 
-    private func evaluate(location: CGPoint) {
+    private func rebuildBands() {
         let width = effectiveWidth
-        let nowInside = NSScreen.screens.contains { screen in
+        cachedBands = NSScreen.screens.map { screen in
             let frame = screen.frame
             let visible = screen.visibleFrame
             let barHeight = max(28, frame.maxY - visible.maxY)
-            let minY = frame.maxY - barHeight
-            let maxY = frame.maxY + 2
-            let minX = frame.maxX - width
-            let maxX = frame.maxX + 2
-            return location.x >= minX && location.x <= maxX && location.y >= minY && location.y <= maxY
+            return ZoneBand(
+                minX: frame.maxX - width,
+                maxX: frame.maxX + 2,
+                minY: frame.maxY - barHeight,
+                maxY: frame.maxY + 2
+            )
         }
+    }
+
+    private func evaluate(location: CGPoint) {
+        if cachedBands.isEmpty {
+            rebuildBands()
+        }
+        let nowInside = cachedBands.contains { $0.contains(location) }
 
         if nowInside != isInside {
             isInside = nowInside
