@@ -75,15 +75,22 @@ final class FloatingBarController {
             panel.makeKey()
         }
         installDismissMonitors()
-        manager.setFloatingBarVisibility(visible: true, focusSearch: focusSearch)
+        manager.setFloatingBarVisibility(visible: true)
     }
 
     func close() {
         removeDismissMonitors()
-        panel?.orderOut(nil)
+        isResizeScheduled = false
+        if let panel {
+            panel.orderOut(nil)
+            panel.contentViewController = nil
+            self.panel = nil
+        }
+        hostingController = nil
         state.searchText = ""
         state.showAlwaysHidden = false
         state.selectedIndex = 0
+        state.focusSearchToken = 0
         manager.setFloatingBarVisibility(visible: false)
     }
 
@@ -141,14 +148,16 @@ final class FloatingBarController {
         let panelWidth = min(max(320, fittedSize.width), 680)
         let panelHeight = max(84, fittedSize.height)
 
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return }
         let anchor = anchorFrameProvider()
         let targetScreen: NSScreen
         if let anchor,
-           let matched = NSScreen.screens.first(where: { $0.frame.intersects(anchor) }) {
+           let matched = screens.first(where: { $0.frame.intersects(anchor) }) {
             targetScreen = matched
         } else {
             let mouse = NSEvent.mouseLocation
-            targetScreen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens[0]
+            targetScreen = screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? screens[0]
         }
 
         let visible = targetScreen.visibleFrame

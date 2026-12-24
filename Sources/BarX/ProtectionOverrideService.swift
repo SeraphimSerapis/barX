@@ -160,10 +160,6 @@ final class ProtectionOverrideService {
             .appendingPathComponent("Library/Preferences/com.apple.universalaccess.plist")
     }
 
-    var backupPath: String {
-        backupStore.fileURL.path
-    }
-
     var hasBackup: Bool {
         loadBackup() != nil
     }
@@ -847,8 +843,8 @@ final class ProtectionOverrideService {
     }
 
     func readControlCenterTrackedData() -> Data? {
-        // 1. Prefer CFPreferences when readable so we observe live cfprefsd state over stale disk snapshots.
-        let canReadViaCF: Bool = withScopedURL(for: .controlCenter) { url in
+        // 1. Security-scoped read: prefer CFPreferences for live cfprefsd state, falling back to file read in the same scope.
+        if let scoped: Data = withScopedURL(for: .controlCenter, { url in
             let plistURL = url.hasDirectoryPath
                 ? url.appendingPathComponent("group.com.apple.controlcenter.plist")
                 : url
@@ -856,11 +852,21 @@ final class ProtectionOverrideService {
                 let domain = Self.ccDomainPath as CFString
                 let key = Self.ccTrackedKey as CFString
                 CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
-                return CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) != nil
+                if let raw = CFPreferencesCopyValue(key, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) as? Data {
+                    return raw
+                }
             }
-            return false
-        } ?? false
-        if canReadViaCF || FileManager.default.isReadableFile(atPath: Self.ccPlistURL.path) {
+            guard let data = try? Data(contentsOf: plistURL),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+                  let tracked = plist[Self.ccTrackedKey] as? Data
+            else { return nil }
+            return tracked
+        }) {
+            return scoped
+        }
+
+        // 2. Unscoped CFPreferences fallback when no bookmark was usable.
+        if FileManager.default.isReadableFile(atPath: Self.ccPlistURL.path) {
             let domain = Self.ccDomainPath as CFString
             let key = Self.ccTrackedKey as CFString
             CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
@@ -868,19 +874,6 @@ final class ProtectionOverrideService {
                 return raw
             }
         }
-
-        // 2. Security-scoped directory file fallback.
-        let scoped: Data? = withScopedURL(for: .controlCenter) { url in
-            let plistURL = url.hasDirectoryPath
-                ? url.appendingPathComponent("group.com.apple.controlcenter.plist")
-                : url
-            guard let data = try? Data(contentsOf: plistURL),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
-                  let tracked = plist[Self.ccTrackedKey] as? Data
-            else { return nil }
-            return tracked
-        }
-        if let scoped { return scoped }
 
         // 3. Direct file read fallback if permitted.
         if let data = try? Data(contentsOf: Self.ccPlistURL),
@@ -1128,28 +1121,31 @@ final class ProtectionOverrideService {
     }
 
     private func readUniversalAccessDictionary() -> [String: Any]? {
-        let hasScopedAccess: Bool = withScopedURL(for: .universalAccess) { url in
-            FileManager.default.isReadableFile(atPath: url.path)
-        } ?? false
-        let isReadable = hasScopedAccess || FileManager.default.isReadableFile(atPath: Self.uaPlistURL.path)
+        // 1. Security-scoped read: prefer CFPreferences for live cfprefsd state, falling back to file read in the same scope.
+        if let scoped: [String: Any] = withScopedURL(for: .universalAccess, { url in
+            if FileManager.default.isReadableFile(atPath: url.path) {
+                let domain = Self.uaDomain as CFString
+                CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+                if let display = CFPreferencesCopyValue(Self.uaDisplayKey as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
+                    return [Self.uaDisplayKey: display]
+                }
+            }
+            guard let data = try? Data(contentsOf: url),
+                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+            else { return nil }
+            return plist
+        }) {
+            return scoped
+        }
 
-        // 1. Prefer CFPreferences when readable so we observe live cfprefsd state over stale disk snapshots.
-        if isReadable {
+        // 2. Unscoped CFPreferences fallback when no bookmark was usable.
+        if FileManager.default.isReadableFile(atPath: Self.uaPlistURL.path) {
             let domain = Self.uaDomain as CFString
             CFPreferencesSynchronize(domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
             if let display = CFPreferencesCopyValue(Self.uaDisplayKey as CFString, domain, kCFPreferencesCurrentUser, kCFPreferencesAnyHost) {
                 return [Self.uaDisplayKey: display]
             }
         }
-
-        // 2. Security-scoped plist URL fallback.
-        let scoped: [String: Any]? = withScopedURL(for: .universalAccess) { url in
-            guard let data = try? Data(contentsOf: url),
-                  let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
-            else { return nil }
-            return plist
-        }
-        if let scoped { return scoped }
 
         // 3. Direct file read fallback if permitted.
         if let data = try? Data(contentsOf: Self.uaPlistURL),

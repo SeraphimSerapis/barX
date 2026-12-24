@@ -66,10 +66,6 @@ enum ProtectionOverrideBridge {
         BXProtectionOverrideIsAvailable()
     }
 
-    static func isLiveActivityHidden(clientID: String) -> Bool {
-        BXProtectionOverrideIsLiveActivityHidden(clientID)
-    }
-
     @discardableResult
     static func setLiveActivityHidden(clientID: String, hidden: Bool) -> Bool {
         BXProtectionOverrideSetLiveActivityHidden(clientID, hidden)
