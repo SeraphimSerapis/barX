@@ -7,7 +7,6 @@ public final class SerialAsyncCoalescer<Result: Sendable> {
     private var isRunning = false
     private var pendingOperation: (@MainActor () async -> Result)?
     private var pendingWaiters: [CheckedContinuation<Result, Never>] = []
-    private var activeTask: Task<Void, Never>?
 
     public init() {}
 
@@ -30,8 +29,8 @@ public final class SerialAsyncCoalescer<Result: Sendable> {
     private func startLoop() {
         isRunning = true
         // Capture self strongly for the duration of the active loop so dropping external references
-        // mid-flight cannot abandon unresumed continuations. Cleared when the loop returns to idle.
-        activeTask = Task { @MainActor in
+        // mid-flight cannot abandon unresumed continuations.
+        Task { @MainActor in
             while let operation = self.pendingOperation {
                 let waiters = self.pendingWaiters
                 self.pendingOperation = nil
@@ -44,7 +43,6 @@ public final class SerialAsyncCoalescer<Result: Sendable> {
                 }
             }
             self.isRunning = false
-            self.activeTask = nil
         }
     }
 }

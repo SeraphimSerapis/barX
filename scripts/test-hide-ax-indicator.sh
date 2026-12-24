@@ -462,4 +462,201 @@ assert "APIUsageLiveActivityHiddenClients" not in ua, ua
 PY
 echo "PASS: fallback-locked restore restores Universal Access without touching Control Center or VisibleCC"
 
+# 17. Malformed fixture plists (corrupt binary, non-dict root, int isAllowed, truthy non-string identityKey) are handled cleanly.
+FUZZ_PLIST_DIR="${TMPDIR_FIXTURE}/fuzz-plists"
+mkdir -p "${FUZZ_PLIST_DIR}"
+
+# 17a. Corrupt UA plist exits non-zero without Python traceback.
+printf 'not-a-valid-plist' > "${FUZZ_PLIST_DIR}/com.apple.universalaccess.plist"
+set +e
+ERR_OUT="$("${TARGET}" status --fixture-dir "${FUZZ_PLIST_DIR}" 2>&1 >/dev/null)"
+ERR_RC=$?
+set -e
+test "${ERR_RC}" -ne 0
+if printf '%s\n' "${ERR_OUT}" | grep -q "Traceback"; then
+    echo "FAIL: unexpected Python traceback on corrupt UA plist: ${ERR_OUT}" >&2
+    exit 1
+fi
+
+# 17b. Non-dict root UA plist exits non-zero cleanly.
+/usr/bin/python3 - "${FUZZ_PLIST_DIR}" <<'PY'
+import os, plistlib, sys
+with open(os.path.join(sys.argv[1], "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump(["not", "a", "dict"], f, fmt=plistlib.FMT_BINARY)
+PY
+set +e
+ERR_OUT="$("${TARGET}" status --fixture-dir "${FUZZ_PLIST_DIR}" 2>&1 >/dev/null)"
+ERR_RC=$?
+set -e
+test "${ERR_RC}" -ne 0
+if printf '%s\n' "${ERR_OUT}" | grep -q "Traceback"; then
+    echo "FAIL: unexpected Python traceback on array-root UA plist" >&2
+    exit 1
+fi
+
+# 17c. Wrong-type isAllowed (int 1 instead of bool) in trackedApplications is rejected without mutating files.
+/usr/bin/python3 - "${FUZZ_PLIST_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+display_state = {
+    "clients": [
+        {"client": {"identityKey": 123, "clientID": "  bundle:com.fallback.Client  "}},
+        {"client": {"identityKey": "bundle:   "}},
+    ]
+}
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({
+        "DisplayInUseState": plistlib.dumps(display_state, fmt=plistlib.FMT_BINARY),
+        "APIUsageLiveActivityHiddenClients": [123, {"bad": True}, "com.valid.Existing"],
+    }, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({
+        "trackedApplications": plistlib.dumps([{"bundle": {"_0": "com.a"}}, {"isAllowed": 1}], fmt=plistlib.FMT_BINARY)
+    }, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+STATUS_FALLBACK="$("${TARGET}" status --json --fixture-dir "${FUZZ_PLIST_DIR}")"
+/usr/bin/python3 - "${STATUS_FALLBACK}" <<'PY'
+import json, sys
+s = json.loads(sys.argv[1])
+assert s["detectedClients"] == ["com.fallback.Client"], s
+assert s["hiddenClients"] == ["com.valid.Existing"], s
+assert s["controlCenterValid"] is False, s
+PY
+set +e
+ERR_OUT="$("${TARGET}" hide --fixture-dir "${FUZZ_PLIST_DIR}" 2>&1 >/dev/null)"
+ERR_RC=$?
+set -e
+test "${ERR_RC}" -ne 0
+test ! -e "${FUZZ_PLIST_DIR}/backup.json"
+if printf '%s\n' "${ERR_OUT}" | grep -q "Traceback"; then
+    echo "FAIL: unexpected Python traceback on int isAllowed" >&2
+    exit 1
+fi
+echo "PASS: malformed fixture plists handled cleanly without tracebacks"
+
+# 18. Malformed backup.json variants are rejected cleanly without traceback or mutating preferences.
+BAD_BACKUP_DIR="${TMPDIR_FIXTURE}/fuzz-backup"
+mkdir -p "${BAD_BACKUP_DIR}"
+/usr/bin/python3 - "${BAD_BACKUP_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({"APIUsageLiveActivityHiddenClients": ["com.keep.Intact"]}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({"NSStatusItem VisibleCC Item-0": False}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({"NSStatusItem VisibleCC Item-0": False}, f, fmt=plistlib.FMT_BINARY)
+PY
+BAD_BAK_UA_HASH="$(shasum -a 256 "${BAD_BACKUP_DIR}/com.apple.universalaccess.plist" | awk '{print $1}')"
+BAD_BAK_CUR_HASH="$(shasum -a 256 "${BAD_BACKUP_DIR}/axvisual-currenthost.plist" | awk '{print $1}')"
+BAD_BAK_CC_HASH="$(shasum -a 256 "${BAD_BACKUP_DIR}/group.com.apple.controlcenter.plist" | awk '{print $1}')"
+
+/usr/bin/python3 - "${TARGET}" "${BAD_BACKUP_DIR}" "${BAD_BAK_UA_HASH}" "${BAD_BAK_CUR_HASH}" "${BAD_BAK_CC_HASH}" <<'PY'
+import base64, hashlib, json, os, plistlib, subprocess, sys
+
+target, base_dir, ua_hash, cur_hash, cc_hash = sys.argv[1:6]
+valid_bool = {"type": "bplist_b64", "data": base64.b64encode(plistlib.dumps(True, fmt=plistlib.FMT_BINARY)).decode("ascii")}
+int_bplist = {"type": "bplist_b64", "data": base64.b64encode(plistlib.dumps(123, fmt=plistlib.FMT_BINARY)).decode("ascii")}
+not_plist_b64 = {"type": "bplist_b64", "data": base64.b64encode(b"not a plist").decode("ascii")}
+
+def base_backup():
+    return {
+        "version": 1,
+        "mode": "fixture",
+        "universalaccess": {"had_hidden_clients": True, "hidden_clients": ["com.a"], "added_clients": []},
+        "axvisual_currenthost": {"managed": True, "had_visible_cc": True, "visible_cc": valid_bool},
+        "axvisual_anyhost": {"managed": True, "had_visible_cc": False, "visible_cc": None},
+        "controlcenter": {"managed": True, "had_tracked_applications": True, "had_entry": False},
+    }
+
+malformed_payloads = [
+    "{truncated",
+    "",
+    "[]",
+    json.dumps({**base_backup(), "axvisual_currenthost": {"managed": True, "had_visible_cc": True, "visible_cc": None}}),
+    json.dumps({**base_backup(), "axvisual_currenthost": {"managed": True, "had_visible_cc": True, "visible_cc": {"type": "none", "data": None}}}),
+    json.dumps({**base_backup(), "axvisual_currenthost": {"managed": True, "had_visible_cc": True, "visible_cc": {"type": "bplist_b64", "data": "!!!bad-b64!!!"}}}),
+    json.dumps({**base_backup(), "axvisual_currenthost": {"managed": True, "had_visible_cc": True, "visible_cc": not_plist_b64}}),
+    json.dumps({**base_backup(), "controlcenter": {"managed": True, "had_entry": True, "entry_key": int_bplist}}),
+    json.dumps({**base_backup(), "controlcenter": {"managed": True, "had_entry": True, "entry_index": True}}),
+    json.dumps({**base_backup(), "universalaccess": {"had_hidden_clients": True, "hidden_clients": "not-a-list"}}),
+    json.dumps({**base_backup(), "axvisual_anyhost": {"managed": "false", "had_visible_cc": False, "visible_cc": None}}),
+]
+
+def sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+bak_path = os.path.join(base_dir, "backup.json")
+for idx, raw in enumerate(malformed_payloads):
+    with open(bak_path, "w", encoding="utf-8") as fh:
+        fh.write(raw)
+    proc = subprocess.run([target, "restore", "--fixture-dir", base_dir], capture_output=True, text=True)
+    assert proc.returncode != 0, f"case {idx} unexpectedly succeeded"
+    assert "Traceback" not in proc.stderr, f"case {idx} leaked traceback: {proc.stderr}"
+    assert os.path.exists(bak_path), f"case {idx} removed corrupt backup"
+    assert sha256(os.path.join(base_dir, "com.apple.universalaccess.plist")) == ua_hash, f"case {idx} mutated UA"
+    assert sha256(os.path.join(base_dir, "axvisual-currenthost.plist")) == cur_hash, f"case {idx} mutated AX cur"
+    assert sha256(os.path.join(base_dir, "group.com.apple.controlcenter.plist")) == cc_hash, f"case {idx} mutated CC"
+PY
+echo "PASS: malformed backup.json variants rejected cleanly without mutating preferences"
+
+# 19. Unusual --bundle values and non-directory --fixture-dir are rejected cleanly; Unicode paths round-trip.
+BUNDLE_DIR="${TMPDIR_FIXTURE}/bundles"
+mkdir -p "${BUNDLE_DIR}"
+/usr/bin/python3 - "${BUNDLE_DIR}" <<'PY'
+import os, plistlib, sys
+base = sys.argv[1]
+with open(os.path.join(base, "com.apple.universalaccess.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "group.com.apple.controlcenter.plist"), "wb") as f:
+    plistlib.dump({"trackedApplications": plistlib.dumps([], fmt=plistlib.FMT_BINARY)}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-currenthost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+with open(os.path.join(base, "axvisual-anyhost.plist"), "wb") as f:
+    plistlib.dump({}, f, fmt=plistlib.FMT_BINARY)
+PY
+for bad_bundle in "" "   " "bundle:" "path:" "bundle:   " "*allApps" "bundle:*allApps" "--dry-run" "-bool"; do
+    set +e
+    ERR_OUT="$("${TARGET}" hide --fixture-dir "${BUNDLE_DIR}" --bundle "${bad_bundle}" 2>&1 >/dev/null)"
+    ERR_RC=$?
+    set -e
+    test "${ERR_RC}" -ne 0
+    if printf '%s\n' "${ERR_OUT}" | grep -q "Traceback"; then
+        echo "FAIL: traceback on bad --bundle '${bad_bundle}'" >&2
+        exit 1
+    fi
+done
+test ! -e "${BUNDLE_DIR}/backup.json"
+
+# Regular file passed to --fixture-dir exits cleanly without traceback.
+NOT_A_DIR="${TMPDIR_FIXTURE}/not-a-dir.txt"
+printf 'x' > "${NOT_A_DIR}"
+set +e
+ERR_OUT="$("${TARGET}" hide --fixture-dir "${NOT_A_DIR}" 2>&1 >/dev/null)"
+ERR_RC=$?
+set -e
+test "${ERR_RC}" -ne 0
+if printf '%s\n' "${ERR_OUT}" | grep -q "Traceback"; then
+    echo "FAIL: traceback on regular file --fixture-dir" >&2
+    exit 1
+fi
+
+# Valid Unicode + spaces path --bundle works through hide and restore.
+"${TARGET}" hide --fixture-dir "${BUNDLE_DIR}" --bundle "path:/Applications/My App (2026) 🚀.app" >/dev/null
+/usr/bin/python3 - "${BUNDLE_DIR}" <<'PY'
+import os, plistlib, sys
+with open(os.path.join(sys.argv[1], "com.apple.universalaccess.plist"), "rb") as f:
+    ua = plistlib.load(f)
+assert ua["APIUsageLiveActivityHiddenClients"] == ["/Applications/My App (2026) 🚀.app"], ua
+PY
+"${TARGET}" restore --fixture-dir "${BUNDLE_DIR}" >/dev/null
+test ! -e "${BUNDLE_DIR}/backup.json"
+echo "PASS: unusual --bundle values and non-directory --fixture-dir handled cleanly"
+
 echo "ALL TESTS PASSED"

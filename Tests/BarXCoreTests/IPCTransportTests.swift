@@ -4,8 +4,97 @@ import Testing
 @testable import BarXCore
 
 private func makeShortSocketPath() -> String {
-    // Keep well under macOS 104-byte sun_path limit.
-    "/tmp/bx-\(UInt32.random(in: 100000...999999)).sock"
+    // Keep well under macOS 103-byte usable sun_path limit and unique across PIDs/parallel runs.
+    "/tmp/bx-\(getpid())-\(UUID().uuidString.prefix(12)).sock"
+}
+
+private func makeShortTempDir() -> String {
+    "/tmp/bxd-\(getpid())-\(UUID().uuidString.prefix(10))"
+}
+
+/// Sends `payload` while concurrently draining the response on a single thread using `poll()`,
+/// preventing blocking-write deadlocks or EPIPE races when the peer rejects oversized payloads.
+private func sendOversizedAndReadReply(fd: Int32, payload: Data, timeoutMs: Int32 = 3000) -> Data {
+    let origFlags = fcntl(fd, F_GETFL)
+    if origFlags >= 0 {
+        _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+    }
+    defer {
+        if origFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, origFlags)
+        }
+    }
+
+    var reply = Data()
+    var sent = 0
+    var writeClosed = false
+    let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+    var readBuf = [UInt8](repeating: 0, count: 4096)
+
+    payload.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return }
+        while Date() < deadline {
+            var pfd = pollfd(
+                fd: fd,
+                events: Int16(POLLIN) | ((!writeClosed && sent < rawBuf.count) ? Int16(POLLOUT) : 0),
+                revents: 0
+            )
+            let remainingMs = max(1, Int32(deadline.timeIntervalSinceNow * 1000.0))
+            let ready = Darwin.poll(&pfd, 1, remainingMs)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if ready == 0 {
+                break
+            }
+
+            if (pfd.revents & Int16(POLLIN | POLLHUP)) != 0 {
+                let n = Darwin.recv(fd, &readBuf, readBuf.count, 0)
+                if n > 0 {
+                    if let nl = readBuf[0..<n].firstIndex(of: 0x0A) {
+                        reply.append(contentsOf: readBuf[0..<nl])
+                        return
+                    }
+                    reply.append(contentsOf: readBuf[0..<n])
+                } else if n == 0 {
+                    return
+                } else if errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR {
+                    return
+                }
+            }
+
+            if !writeClosed && sent < rawBuf.count && (pfd.revents & Int16(POLLOUT)) != 0 {
+                let chunkSize = min(4096, rawBuf.count - sent)
+                let n = Darwin.send(fd, base.advanced(by: sent), chunkSize, 0)
+                if n > 0 {
+                    sent += n
+                } else if n < 0 {
+                    if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                        continue
+                    }
+                    // Server closed receive side after detecting overflow; continue draining reply.
+                    writeClosed = true
+                } else {
+                    writeClosed = true
+                }
+            } else if (pfd.revents & Int16(POLLERR)) != 0 {
+                writeClosed = true
+            }
+        }
+    }
+    return reply
+}
+
+private func waitUntil(timeoutSeconds: Double = 2.0, condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while Date() < deadline {
+        if condition() {
+            return true
+        }
+        usleep(1_000)
+    }
+    return condition()
 }
 
 struct IPCTransportTests {
@@ -134,8 +223,7 @@ struct IPCTransportTests {
 
         var huge = Data(repeating: 0x61, count: IPCTransport.maxRequestBytes + 128)
         huge.append(0x0A)
-        try? IPCTransport.writeAll(fd: fd, data: huge)
-        let reply = try IPCTransport.readLine(fd: fd, maxBytes: IPCTransport.maxResponseBytes)
+        let reply = sendOversizedAndReadReply(fd: fd, payload: huge)
         let decoded = try JSONDecoder().decode(IPCResponse.self, from: reply)
         #expect(!decoded.ok)
         #expect(decoded.error?.code == "payload_too_large")
@@ -153,7 +241,7 @@ struct IPCTransportTests {
     }
 
     @Test func preservesPermissionsOfExistingCustomParentDirectory() throws {
-        let customDir = "/tmp/bx-dir-\(UInt32.random(in: 100000...999999))"
+        let customDir = makeShortTempDir()
         try FileManager.default.createDirectory(atPath: customDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: customDir) }
         #expect(chmod(customDir, 0o755) == 0)
@@ -198,13 +286,33 @@ struct IPCTransportTests {
         let socketPath = makeShortSocketPath()
         defer { _ = unlink(socketPath) }
 
+        final class AtomicFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() {
+                lock.lock()
+                value = true
+                lock.unlock()
+            }
+            func get() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let handlerCalled = AtomicFlag()
+
         let server = LocalIPCServer(socketPath: socketPath) { req in
-            .success(id: req.id, result: .pong(version: "should-not-run"))
+            handlerCalled.set()
+            return .success(id: req.id, result: .pong(version: "should-not-run"))
         }
         try server.start()
 
         let fd = try IPCTransport.connectSocket(path: socketPath, timeoutSeconds: 2)
         defer { close(fd) }
+
+        // Ensure the server actually accepted the client before stopping.
+        #expect(waitUntil { server.activeClientCount == 1 })
 
         server.stop()
         let payload = try JSONEncoder().encode(IPCRequest(id: "revoked", command: .ping)) + Data([0x0A])
@@ -215,6 +323,8 @@ struct IPCTransportTests {
             #expect(!decoded.ok)
             #expect(decoded.error?.code == "ipc_disabled")
         }
+        #expect(waitUntil { server.activeClientCount == 0 })
+        #expect(!handlerCalled.get())
     }
 
     @Test func statusPayloadDecodesLegacyAndUnknownBackendLeniently() throws {

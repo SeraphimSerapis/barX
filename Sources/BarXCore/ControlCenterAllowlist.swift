@@ -13,6 +13,17 @@ public struct ProtectionClientInfo: Codable, Sendable, Equatable {
 }
 
 public enum ControlCenterAllowlist {
+    private static let maxWalkDepth = 64
+    private static let maxVisitedNodes = 20_000
+
+    private static func strictBool(_ value: Any) -> Bool? {
+        let ref = value as AnyObject
+        guard CFGetTypeID(ref) == CFBooleanGetTypeID() else {
+            return nil
+        }
+        return value as? Bool
+    }
+
     private static func parseTrackedArray(from data: Data) -> [Any]? {
         guard !data.isEmpty,
               let plist = try? PropertyListSerialization.propertyList(
@@ -39,7 +50,7 @@ public enum ControlCenterAllowlist {
                     return nil
                 }
             }
-            if let isAllowed = valueDict["isAllowed"], !(isAllowed is Bool) {
+            if let isAllowed = valueDict["isAllowed"], strictBool(isAllowed) == nil {
                 return nil
             }
             index += 2
@@ -66,7 +77,8 @@ public enum ControlCenterAllowlist {
         while index + 1 < array.count {
             if let id = bundleID(fromKeyObject: array[index]),
                let valueDict = array[index + 1] as? [String: Any],
-               let isAllowed = valueDict["isAllowed"] as? Bool,
+               let rawAllowed = valueDict["isAllowed"],
+               let isAllowed = strictBool(rawAllowed),
                !isAllowed {
                 disallowed.insert(id)
             }
@@ -86,7 +98,7 @@ public enum ControlCenterAllowlist {
                 guard let valueDict = array[index + 1] as? [String: Any] else {
                     return nil
                 }
-                return valueDict["isAllowed"] as? Bool
+                return valueDict["isAllowed"].flatMap(strictBool)
             }
             index += 2
         }
@@ -119,16 +131,23 @@ public enum ControlCenterAllowlist {
         }
 
         // Insert missing entries deterministically so repeated runs stay stable.
-        for id in updates.keys.filter({ !handled.contains($0) }).sorted().reversed() {
-            guard let desiredAllowed = updates[id] else { continue }
-            let bundleRef: [String: Any] = ["bundle": ["_0": id]]
-            let newValue: [String: Any] = [
-                "location": bundleRef,
-                "menuItemLocations": [bundleRef],
-                "isAllowed": desiredAllowed,
-            ]
-            array.insert(newValue, at: 0)
-            array.insert(bundleRef, at: 0)
+        let missingIDs = updates.keys.filter { !handled.contains($0) }.sorted()
+        if !missingIDs.isEmpty {
+            var prefix: [Any] = []
+            prefix.reserveCapacity(missingIDs.count * 2 + array.count)
+            for id in missingIDs {
+                guard let desiredAllowed = updates[id] else { continue }
+                let bundleRef: [String: Any] = ["bundle": ["_0": id]]
+                let newValue: [String: Any] = [
+                    "location": bundleRef,
+                    "menuItemLocations": [bundleRef],
+                    "isAllowed": desiredAllowed,
+                ]
+                prefix.append(bundleRef)
+                prefix.append(newValue)
+            }
+            prefix.append(contentsOf: array)
+            array = prefix
         }
 
         return try? PropertyListSerialization.data(
@@ -166,13 +185,14 @@ public enum ControlCenterAllowlist {
     }
 
     public static func normalizeIdentityKey(_ key: String) -> String {
-        if key.hasPrefix("bundle:") {
-            return String(key.dropFirst("bundle:".count))
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("bundle:") {
+            return String(trimmed.dropFirst("bundle:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if key.hasPrefix("path:") {
-            return String(key.dropFirst("path:".count))
+        if trimmed.hasPrefix("path:") {
+            return String(trimmed.dropFirst("path:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return key
+        return trimmed
     }
 
     public static func extractProtectionClients(fromDisplayInUseStateData data: Data) -> [ProtectionClientInfo] {
@@ -187,25 +207,41 @@ public enum ControlCenterAllowlist {
         }
 
         var byID: [String: ProtectionClientInfo] = [:]
+        var visitedNodes = 0
+
+        func firstNonEmptyString(_ candidates: [Any?]) -> String? {
+            for candidate in candidates {
+                if let str = candidate as? String {
+                    let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        return trimmed
+                    }
+                }
+            }
+            return nil
+        }
 
         func record(rawID: String, displayName: String?, bundlePath: String?) {
             let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             let normalized = normalizeIdentityKey(trimmed)
-            guard normalized != "*allApps" else { return }
+            guard !normalized.isEmpty, normalized != "*allApps" else { return }
+            let cleanPath = bundlePath?.trimmingCharacters(in: .whitespacesAndNewlines)
             let inferredPath: String?
-            if let bundlePath, !bundlePath.isEmpty {
-                inferredPath = bundlePath
+            if let cleanPath, !cleanPath.isEmpty {
+                inferredPath = cleanPath
             } else if trimmed.hasPrefix("path:") {
                 inferredPath = normalized
             } else {
                 inferredPath = nil
             }
+            let cleanName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
             let inferredName: String
-            if let displayName, !displayName.isEmpty {
-                inferredName = displayName
+            if let cleanName, !cleanName.isEmpty {
+                inferredName = cleanName
             } else if let path = inferredPath {
-                inferredName = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                let candidate = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                inferredName = candidate.isEmpty ? normalized : candidate
             } else if let last = normalized.split(separator: ".").last, !last.isEmpty {
                 inferredName = String(last)
             } else {
@@ -223,51 +259,64 @@ public enum ControlCenterAllowlist {
 
         func inspectClientEntry(_ entry: [String: Any]) {
             let clientDict = (entry["client"] as? [String: Any]) ?? entry
-            let rawID = (clientDict["identityKey"] as? String)
-                ?? (clientDict["clientID"] as? String)
-                ?? (clientDict["bundleID"] as? String)
-                ?? (clientDict["bundleIdentifier"] as? String)
-                ?? (clientDict["id"] as? String)
-                ?? (entry["identityKey"] as? String)
-                ?? (entry["clientID"] as? String)
-            guard let rawID else { return }
-            let displayName = (clientDict["displayName"] as? String)
-                ?? (clientDict["name"] as? String)
-                ?? (entry["displayName"] as? String)
-                ?? (entry["name"] as? String)
-            let bundlePath = (clientDict["bundlePath"] as? String)
-                ?? (clientDict["path"] as? String)
-                ?? (entry["bundlePath"] as? String)
-                ?? (entry["path"] as? String)
+            guard let rawID = firstNonEmptyString([
+                clientDict["identityKey"],
+                clientDict["clientID"],
+                clientDict["bundleID"],
+                clientDict["bundleIdentifier"],
+                clientDict["id"],
+                entry["identityKey"],
+                entry["clientID"],
+            ]) else {
+                return
+            }
+            let displayName = firstNonEmptyString([
+                clientDict["displayName"],
+                clientDict["name"],
+                entry["displayName"],
+                entry["name"],
+            ])
+            let bundlePath = firstNonEmptyString([
+                clientDict["bundlePath"],
+                clientDict["path"],
+                entry["bundlePath"],
+                entry["path"],
+            ])
             record(rawID: rawID, displayName: displayName, bundlePath: bundlePath)
         }
 
-        func walk(_ node: Any) {
+        func walk(_ node: Any, depth: Int) {
+            guard depth < maxWalkDepth, visitedNodes < maxVisitedNodes else {
+                return
+            }
+            visitedNodes += 1
+
             if let array = node as? [Any] {
                 for element in array {
+                    guard visitedNodes < maxVisitedNodes else { return }
                     if let dict = element as? [String: Any] {
                         let beforeCount = byID.count
                         inspectClientEntry(dict)
                         if byID.count == beforeCount {
-                            walk(dict)
+                            walk(dict, depth: depth + 1)
                         }
                     } else {
-                        walk(element)
+                        walk(element, depth: depth + 1)
                     }
                 }
             } else if let dict = node as? [String: Any] {
                 // macOS 27 live shape: top-level dict with `clients: [{ client: { identityKey: "bundle:..." } }]`
                 if let clients = dict["clients"] {
-                    walk(clients)
+                    walk(clients, depth: depth + 1)
                 }
                 if let activeClients = dict["activeClients"] {
-                    walk(activeClients)
+                    walk(activeClients, depth: depth + 1)
                 }
                 if let entries = dict["entries"] {
-                    walk(entries)
+                    walk(entries, depth: depth + 1)
                 }
                 if let items = dict["items"] {
-                    walk(items)
+                    walk(items, depth: depth + 1)
                 }
 
                 // Direct client entry dict.
@@ -281,6 +330,7 @@ public enum ControlCenterAllowlist {
 
                 // Map keyed by identityKey / bundle: / path: strings.
                 for (key, value) in dict {
+                    guard visitedNodes < maxVisitedNodes else { return }
                     if key == "clients" || key == "activeClients" || key == "entries" || key == "items" {
                         continue
                     }
@@ -288,13 +338,13 @@ public enum ControlCenterAllowlist {
                         let meta = value as? [String: Any]
                         record(
                             rawID: key,
-                            displayName: (meta?["displayName"] as? String) ?? (meta?["name"] as? String),
-                            bundlePath: (meta?["bundlePath"] as? String) ?? (meta?["path"] as? String)
+                            displayName: firstNonEmptyString([meta?["displayName"], meta?["name"]]),
+                            bundlePath: firstNonEmptyString([meta?["bundlePath"], meta?["path"]])
                         )
                     } else if let sub = value as? [String: Any] {
-                        walk(sub)
+                        walk(sub, depth: depth + 1)
                     } else if let subArray = value as? [Any] {
-                        walk(subArray)
+                        walk(subArray, depth: depth + 1)
                     }
                 }
             }
@@ -304,21 +354,21 @@ public enum ControlCenterAllowlist {
         // `clients` entries and `usage[].source` entries so `usage[].target` and other nested metadata
         // cannot pull in unrelated system services.
         if let rootDict = plist as? [String: Any],
-           rootDict["clients"] is [[String: Any]] || rootDict["usage"] is [[String: Any]] {
-            if let topClients = rootDict["clients"] as? [[String: Any]] {
-                for entry in topClients {
+           rootDict["clients"] is [Any] || rootDict["usage"] is [Any] {
+            if let topClients = rootDict["clients"] as? [Any] {
+                for case let entry as [String: Any] in topClients {
                     inspectClientEntry(entry)
                 }
             }
-            if let usageEntries = rootDict["usage"] as? [[String: Any]] {
-                for entry in usageEntries {
+            if let usageEntries = rootDict["usage"] as? [Any] {
+                for case let entry as [String: Any] in usageEntries {
                     if let source = entry["source"] as? [String: Any] {
                         inspectClientEntry(source)
                     }
                 }
             }
         } else {
-            walk(plist)
+            walk(plist, depth: 0)
         }
 
         return byID.values.sorted { lhs, rhs in
