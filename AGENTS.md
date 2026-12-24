@@ -32,7 +32,7 @@ Expected OS behavior:
 
 * Swift code: `swift test`
 * Indicator script: `./scripts/test-hide-ax-indicator.sh`
-* App bundle and signing: `./scripts/build-app.sh && codesign --verify --deep --strict build/BarX.app`
+* App bundle and signing: `./scripts/build-app.sh` (runs `codesign --verify --deep --strict build/BarX.app`)
 
 ## Safety & State Boundaries
 
