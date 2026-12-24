@@ -72,7 +72,8 @@ existing socket path before unlinking avoids hijacking a live instance.
 
 * macOS limits `sockaddr_un.sun_path` to 104 bytes including the NUL terminator, so long custom
   `BARX_SOCKET` paths fail with an error.
-* Agents and scripts need `BarX.app` running for every command except `barx schema`.
+* Agents and scripts need `BarX.app` running for every command except `barx schema`,
+  `barx restore-menubar`, `--help`, and `--version`.
 
 **Rejected.** Localhost HTTP server. It adds port conflicts, network firewall prompts, and secret
 management without helping local callers.
@@ -99,8 +100,9 @@ allow-list.
 
 * Briefly lifting the assertion inside the clock zone flashes hidden icons for users who hover the
   clock.
-* `trackedApplications` is an undocumented alternating `[key, value]` binary plist schema. BarX
-  treats parse failures as empty and never overwrites unreadable data.
+* `trackedApplications` is an undocumented alternating `[key, value]` binary plist schema. The
+  parser returns `nil` on malformed data, callers treat failures as empty when filtering UI, and
+  BarX never overwrites unreadable data.
 
 **Rejected.** Hardcoding a small allow-list of system IDs. New macOS builds allocate higher IDs and
 silently lose icons.
