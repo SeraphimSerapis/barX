@@ -102,15 +102,15 @@ private struct AppsSettingsPane: View {
         }
     }
 
-    private var filteredApps: [ManagedApp] {
-        scopedApps.filter { app in
+    private func filteredApps(in scoped: [ManagedApp]) -> [ManagedApp] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        return scoped.filter { app in
             switch filter {
             case .all: break
             case .visible: if app.tier != .visible { return false }
             case .hidden: if app.tier != .hidden { return false }
             case .alwaysHidden: if app.tier != .alwaysHidden { return false }
             }
-            let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return true }
             return Layout.fuzzyMatchScore(
                 query: trimmed,
@@ -121,23 +121,36 @@ private struct AppsSettingsPane: View {
         }
     }
 
-    private var scopedVisibleCount: Int {
-        scopedApps.filter { $0.tier == .visible && !$0.disallowedBySystemSettings }.count
-    }
-
-    private var scopedHiddenCount: Int {
-        scopedApps.filter { $0.tier == .hidden }.count
-    }
-
-    private var scopedAlwaysHiddenCount: Int {
-        scopedApps.filter { $0.tier == .alwaysHidden }.count
-    }
-
-    private var disabledInSettingsCount: Int {
-        scopedApps.filter(\.disallowedBySystemSettings).count
+    private func appCounts(in scoped: [ManagedApp]) -> (visible: Int, hidden: Int, alwaysHidden: Int, disabled: Int) {
+        var visible = 0
+        var hidden = 0
+        var alwaysHidden = 0
+        var disabled = 0
+        for app in scoped {
+            switch app.tier {
+            case .visible:
+                if !app.disallowedBySystemSettings { visible += 1 }
+            case .hidden:
+                hidden += 1
+            case .alwaysHidden:
+                alwaysHidden += 1
+            }
+            if app.disallowedBySystemSettings {
+                disabled += 1
+            }
+        }
+        return (visible, hidden, alwaysHidden, disabled)
     }
 
     var body: some View {
+        let scoped = scopedApps
+        let filtered = filteredApps(in: scoped)
+        let counts = appCounts(in: scoped)
+        let scopedVisibleCount = counts.visible
+        let scopedHiddenCount = counts.hidden
+        let scopedAlwaysHiddenCount = counts.alwaysHidden
+        let disabledInSettingsCount = counts.disabled
+
         VStack(alignment: .leading, spacing: 12) {
             if !manager.isTrusted {
                 HStack(spacing: 10) {
@@ -208,7 +221,7 @@ private struct AppsSettingsPane: View {
                     .textSelection(.enabled)
             }
 
-            List(filteredApps) { app in
+            List(filtered) { app in
                 AppTierRow(
                     app: app,
                     onTierChange: { tier in manager.setVisibility(bundleID: app.bundleID, tier: tier) },
@@ -217,7 +230,7 @@ private struct AppsSettingsPane: View {
             }
             .listStyle(.inset)
             .overlay {
-                if filteredApps.isEmpty {
+                if filtered.isEmpty {
                     ContentUnavailableView(
                         searchQuery.isEmpty ? "No apps found" : "No matches",
                         systemImage: "menubar.rectangle",
@@ -820,13 +833,14 @@ private struct GeneralSettingsPane: View {
 }
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private let manager: MenuBarManager
     private let navigation = SettingsNavigationState()
     private var window: NSWindow?
 
     init(manager: MenuBarManager) {
         self.manager = manager
+        super.init()
     }
 
     func show(section: SettingsSection? = nil) {
@@ -834,11 +848,18 @@ final class SettingsWindowController {
             navigation.selectedSection = section
         }
         Task { await manager.rescan() }
-        let window = window ?? makeWindow()
+        let window = self.window ?? makeWindow()
         self.window = window
         window.contentView?.needsLayout = true
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        closing.delegate = nil
+        closing.contentViewController = nil
+        window = nil
     }
 
     private func makeWindow() -> NSWindow {
@@ -849,6 +870,7 @@ final class SettingsWindowController {
         window.minSize = NSSize(width: 680, height: 480)
         window.setContentSize(NSSize(width: 780, height: 540))
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.center()
         return window
     }

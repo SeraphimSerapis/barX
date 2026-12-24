@@ -23,22 +23,6 @@ private enum ExitCode {
     static let serverError: Int32 = 3
 }
 
-private struct CLIUsageError: Error {
-    let message: String
-    init(_ message: String) { self.message = message }
-}
-
-private struct ParsedCLI {
-    var json = false
-    var socketPath: String = IPCTransport.defaultSocketPath
-    var showHelp = false
-    var showVersion = false
-    var positionals: [String] = []
-    var tier: VisibilityTier?
-    var runningOnly = false
-    var includeAll = false
-}
-
 private func printHelp() {
     let text = """
     barx: control BarX menu bar visibility from the terminal or AI agents
@@ -93,157 +77,6 @@ private func fail(_ message: String, code: String, exitCode: Int32, json: Bool) 
         fputs("barx: \(message)\n", stderr)
     }
     exit(exitCode)
-}
-
-private func parseArgs(_ rawArgs: [String]) -> Result<ParsedCLI, CLIUsageError> {
-    var parsed = ParsedCLI()
-    var i = 0
-    var endOfFlags = false
-
-    while i < rawArgs.count {
-        let arg = rawArgs[i]
-        if endOfFlags {
-            parsed.positionals.append(arg)
-            i += 1
-            continue
-        }
-        if arg == "--" {
-            endOfFlags = true
-            i += 1
-            continue
-        }
-        if arg == "--json" {
-            parsed.json = true
-        } else if arg == "-h" || arg == "--help" {
-            parsed.showHelp = true
-        } else if arg == "--version" {
-            parsed.showVersion = true
-        } else if arg == "--running-only" {
-            parsed.runningOnly = true
-        } else if arg == "--all" {
-            parsed.includeAll = true
-        } else if arg == "--socket" {
-            guard i + 1 < rawArgs.count else {
-                return .failure(CLIUsageError("Missing value for --socket"))
-            }
-            i += 1
-            parsed.socketPath = rawArgs[i]
-        } else if arg.hasPrefix("--socket=") {
-            parsed.socketPath = String(arg.dropFirst("--socket=".count))
-        } else if arg == "--tier" {
-            guard i + 1 < rawArgs.count else {
-                return .failure(CLIUsageError("Missing value for --tier"))
-            }
-            i += 1
-            guard let tier = VisibilityTier(rawValue: rawArgs[i]) else {
-                return .failure(CLIUsageError("Invalid tier '\(rawArgs[i])' (expected visible, hidden, or always-hidden)"))
-            }
-            parsed.tier = tier
-        } else if arg.hasPrefix("--tier=") {
-            let value = String(arg.dropFirst("--tier=".count))
-            guard let tier = VisibilityTier(rawValue: value) else {
-                return .failure(CLIUsageError("Invalid tier '\(value)' (expected visible, hidden, or always-hidden)"))
-            }
-            parsed.tier = tier
-        } else if arg.hasPrefix("-") {
-            return .failure(CLIUsageError("Unknown option '\(arg)'"))
-        } else {
-            parsed.positionals.append(arg)
-        }
-        i += 1
-    }
-
-    return .success(parsed)
-}
-
-private func buildCommand(from parsed: ParsedCLI) -> Result<IPCCommand, CLIUsageError> {
-    guard let cmd = parsed.positionals.first else {
-        return .failure(CLIUsageError("Missing command. Run 'barx --help' for usage."))
-    }
-    let rest = Array(parsed.positionals.dropFirst())
-
-    switch cmd {
-    case "status":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'status' takes no arguments")) }
-        return .success(.status)
-
-    case "list":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'list' takes no positional arguments")) }
-        return .success(.list(tier: parsed.tier, runningOnly: parsed.runningOnly))
-
-    case "show":
-        guard !rest.isEmpty else { return .failure(CLIUsageError("'show' requires at least one target")) }
-        return .success(.setVisibility(targets: rest, tier: .visible))
-
-    case "hide":
-        guard !rest.isEmpty else { return .failure(CLIUsageError("'hide' requires at least one target")) }
-        return .success(.setVisibility(targets: rest, tier: .hidden))
-
-    case "always-hide":
-        guard !rest.isEmpty else { return .failure(CLIUsageError("'always-hide' requires at least one target")) }
-        return .success(.setVisibility(targets: rest, tier: .alwaysHidden))
-
-    case "set":
-        guard rest.count >= 2 else {
-            return .failure(CLIUsageError("Usage: barx set <visible|hidden|always-hidden> <target...>"))
-        }
-        if let tier = VisibilityTier(rawValue: rest[0]) {
-            return .success(.setVisibility(targets: Array(rest.dropFirst()), tier: tier))
-        }
-        // Tolerate `barx set <target> <tier>` when exactly 2 args and the second is a valid tier.
-        if rest.count == 2, let tier = VisibilityTier(rawValue: rest[1]) {
-            return .success(.setVisibility(targets: [rest[0]], tier: tier))
-        }
-        return .failure(CLIUsageError("Invalid tier '\(rest[0])' (expected visible, hidden, or always-hidden)"))
-
-    case "reveal":
-        guard rest.count == 1 else { return .failure(CLIUsageError("Usage: barx reveal <target>")) }
-        return .success(.reveal(target: rest[0]))
-
-    case "expand":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'expand' takes no positional arguments")) }
-        return .success(.expand(includeAlwaysHidden: parsed.includeAll))
-
-    case "collapse":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'collapse' takes no arguments")) }
-        return .success(.collapse)
-
-    case "toggle":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'toggle' takes no positional arguments")) }
-        return .success(.toggle(includeAlwaysHidden: parsed.includeAll))
-
-    case "restore-menubar":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'restore-menubar' takes no arguments")) }
-        return .success(.ping) // Handled offline before connecting.
-
-    case "config":
-        guard let sub = rest.first else {
-            return .failure(CLIUsageError("Usage: barx config <get|set <key> <value>>"))
-        }
-        switch sub {
-        case "get":
-            guard rest.count == 1 else { return .failure(CLIUsageError("Usage: barx config get")) }
-            return .success(.getConfig)
-        case "set":
-            guard rest.count == 3 else { return .failure(CLIUsageError("Usage: barx config set <key> <value>")) }
-            return .success(.setConfig(key: rest[1], value: rest[2]))
-        default:
-            return .failure(CLIUsageError("Unknown config subcommand '\(sub)' (expected get or set)"))
-        }
-
-    case "indicator":
-        guard rest.count == 1, let action = IndicatorAction(rawValue: rest[0]) else {
-            return .failure(CLIUsageError("Usage: barx indicator <status|hide|restore>"))
-        }
-        return .success(.indicator(action: action))
-
-    case "schema":
-        guard rest.isEmpty else { return .failure(CLIUsageError("'schema' takes no arguments")) }
-        return .success(.schema)
-
-    default:
-        return .failure(CLIUsageError("Unknown command '\(cmd)'. Run 'barx --help' for usage."))
-    }
 }
 
 private func printHumanResult(_ result: IPCResult) {
@@ -335,11 +168,11 @@ private func printHumanResult(_ result: IPCResult) {
 
 let rawArgs = Array(CommandLine.arguments.dropFirst())
 private let parsed: ParsedCLI
-switch parseArgs(rawArgs) {
+switch BarXCLIArguments.parseArgs(rawArgs) {
 case let .success(value):
     parsed = value
 case let .failure(error):
-    fail(error.message, code: "usage_error", exitCode: ExitCode.usage, json: rawArgs.contains("--json"))
+    fail(error.message, code: "usage_error", exitCode: ExitCode.usage, json: BarXCLIArguments.wantsJSON(in: rawArgs))
 }
 
 if parsed.showHelp {
@@ -357,7 +190,7 @@ if parsed.showVersion {
 }
 
 let command: IPCCommand
-switch buildCommand(from: parsed) {
+switch BarXCLIArguments.buildCommand(from: parsed) {
 case let .success(cmd):
     command = cmd
 case let .failure(error):
@@ -382,7 +215,11 @@ if parsed.positionals.first == "restore-menubar" {
         )
     }
     if ledger.isEmpty {
-        print("No BarX-managed hidden icons in ledger.")
+        if parsed.json {
+            emitJSON(.success(result: .updated(targets: [], tier: .visible)))
+        } else {
+            print("No BarX-managed hidden icons in ledger.")
+        }
         exit(ExitCode.ok)
     }
     let home = FileManager.default.homeDirectoryForCurrentUser

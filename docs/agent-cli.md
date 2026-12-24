@@ -17,7 +17,8 @@ barx reveal Slack
 barx toggle
 ```
 
-`barx schema` works offline and does not require `BarX.app` to be running.
+`barx schema`, `barx restore-menubar`, `--help`, and `--version` work offline and do not require
+`BarX.app` to be running.
 
 ## Global options
 
@@ -26,14 +27,14 @@ barx toggle
 | `--json` | Emit pretty-printed JSON on stdout using the `IPCResponse` envelope. |
 | `--socket <path>` | Override the IPC socket path (also accepts `--socket=<path>` or `BARX_SOCKET`). |
 | `-h`, `--help` | Print help and exit `0`. |
-| `--version` | Print CLI version (`0.2.0`) and exit `0`. |
+| `--version` | Print `barx <version>` (includes `(<commit>, <YYYY-MM-DD HH:MMZ>)` when run from `BarX.app` with build metadata in `Info.plist`) and exit `0`. With `--json`, emits a `pong` response envelope. |
 | `--` | Stop flag parsing so later arguments are read as targets. |
 
 ## Commands
 
 | Command | Wire `op` | Description |
 | --- | --- | --- |
-| `barx status` | `status` | Show BarX version, expansion state, allow-list availability, active assertion, clock-zone state, indicator flag, tier counts, and socket path. |
+| `barx status` | `status` | Show BarX version, expansion state, backend, trust state, menu bar access requirement, allow-list availability, active assertion, clock-zone state, indicator flag, tier counts, and socket path. |
 | `barx list [--tier <tier>] [--running-only]` | `list` | List menu bar items. `<tier>` is `visible`, `hidden`, or `always-hidden`. |
 | `barx show <target...>` | `setVisibility` | Set one or more bundle IDs or app names to `visible`. |
 | `barx hide <target...>` | `setVisibility` | Set one or more bundle IDs or app names to `hidden`. |
@@ -46,7 +47,7 @@ barx toggle
 | `barx config get` | `getConfig` | Print the active `BarXConfig` JSON. |
 | `barx config set <key> <value>` | `setConfig` | Update and persist one configuration key. |
 | `barx indicator <status\|hide\|restore>` | `indicator` | Inspect, hide, or restore the macOS Protection Override indicator. |
-| `barx restore-menubar` | (offline) | Restore BarX-managed Control Center hidden icons directly from `managed-hidden.json`. |
+| `barx restore-menubar` | (offline) | Restore BarX-managed Control Center hidden icons directly from `managed-hidden.json`. Exits `0` if the ledger is missing or empty (emitting `updated` with empty `targets` when `--json` is set). |
 | `barx schema` | `schema` | Print the machine-readable IPC schema (schema version `1`, works offline). |
 
 The wire protocol also defines `{"op":"ping"}`, which returns `{"type":"pong","version":"..."}`. It
@@ -142,7 +143,9 @@ Errors return `ok: false` with `error: { "code": "...", "message": "..." }`.
 
 ## Security model
 
-* BarX creates the socket parent directory with mode `0700` and the socket file with mode `0600`.
+* BarX creates missing socket parent directories (and always enforces `0700` on the default
+  `~/Library/Application Support/BarX` directory) with mode `0700`, and creates the socket file with
+  mode `0600`. Existing custom parent directories keep their permissions.
 * Before handling any request, `LocalIPCServer` calls `getpeereid` and drops connections whose
   effective UID does not match BarX's effective UID.
 * On startup, BarX connects to an existing socket path before unlinking it. If a live server

@@ -58,6 +58,12 @@ public enum IPCTransport {
 
     static func makeSockAddr(path: String) throws -> (sockaddr_un, socklen_t) {
         let utf8 = Array(path.utf8)
+        guard !utf8.isEmpty else {
+            throw IPCTransportError.systemError("Socket path must not be empty", errno: EINVAL)
+        }
+        guard !utf8.contains(0) else {
+            throw IPCTransportError.systemError("Socket path must not contain NUL bytes", errno: EINVAL)
+        }
         guard utf8.count <= sunPathLimit else {
             throw IPCTransportError.pathTooLong(path, limit: sunPathLimit)
         }
@@ -74,18 +80,49 @@ public enum IPCTransport {
         return (addr, length)
     }
 
+    static func setCloseOnExec(fd: Int32) {
+        let flags = fcntl(fd, F_GETFD)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+        }
+    }
+
+    static func setNonBlocking(fd: Int32, enabled: Bool) {
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            let nextFlags = enabled ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)
+            _ = fcntl(fd, F_SETFL, nextFlags)
+        }
+    }
+
+    static func setNoSigPipe(fd: Int32) -> Bool {
+        var existing: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        if getsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &existing, &len) == 0, existing != 0 {
+            return true
+        }
+        var noSigPipe: Int32 = 1
+        return setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size)) == 0
+    }
+
     static func configureSocketTimeouts(fd: Int32, seconds: Int) {
-        var tv = timeval(tv_sec: seconds, tv_usec: 0)
+        let clampedSeconds = max(1, seconds)
+        var tv = timeval(tv_sec: clampedSeconds, tv_usec: 0)
         withUnsafePointer(to: &tv) { ptr in
             let size = socklen_t(MemoryLayout<timeval>.size)
             _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, size)
             _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, size)
         }
-        var noSigPipe: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        _ = setNoSigPipe(fd: fd)
     }
 
     static func writeAll(fd: Int32, data: Data) throws {
+        // Never issue send() without SO_NOSIGPIPE; on Darwin, setsockopt(SO_NOSIGPIPE) fails with
+        // EINVAL on an accepted socket whose peer already disconnected, and calling send() then
+        // would terminate the process with SIGPIPE.
+        guard setNoSigPipe(fd: fd) else {
+            throw IPCTransportError.systemError("Socket write failed", errno: EPIPE)
+        }
         try data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return }
             var totalSent = 0
@@ -105,32 +142,39 @@ public enum IPCTransport {
 
     /// Reads bytes until newline (`\n`) or EOF. Throws `payloadTooLarge` if more than `maxBytes` are received.
     static func readLine(fd: Int32, maxBytes: Int) throws -> Data {
-        var result = Data()
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let received = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if received < 0 {
-                if errno == EINTR { continue }
-                throw IPCTransportError.systemError("Socket read failed", errno: errno)
-            }
-            if received == 0 {
-                break
-            }
-            if let newlineIndex = chunk[0..<received].firstIndex(of: 0x0A) {
-                let needed = newlineIndex
-                if result.count + needed > maxBytes {
-                    throw IPCTransportError.payloadTooLarge(result.count + needed, max: maxBytes)
-                }
-                result.append(contentsOf: chunk[0..<needed])
-                break
-            } else {
-                if result.count + received > maxBytes {
-                    throw IPCTransportError.payloadTooLarge(result.count + received, max: maxBytes)
-                }
-                result.append(contentsOf: chunk[0..<received])
-            }
+        guard maxBytes >= 0 else {
+            throw IPCTransportError.payloadTooLarge(0, max: maxBytes)
         }
-        return result
+        var result = Data()
+        return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { chunk in
+            guard let base = chunk.baseAddress else {
+                return result
+            }
+            while true {
+                let received = Darwin.recv(fd, base, chunk.count, 0)
+                if received < 0 {
+                    if errno == EINTR { continue }
+                    throw IPCTransportError.systemError("Socket read failed", errno: errno)
+                }
+                if received == 0 {
+                    break
+                }
+                let slice = UnsafeBufferPointer(start: base, count: received)
+                if let newlineIndex = slice.firstIndex(of: 0x0A) {
+                    if result.count + newlineIndex > maxBytes {
+                        throw IPCTransportError.payloadTooLarge(result.count + newlineIndex, max: maxBytes)
+                    }
+                    result.append(base, count: newlineIndex)
+                    break
+                } else {
+                    if result.count + received > maxBytes {
+                        throw IPCTransportError.payloadTooLarge(result.count + received, max: maxBytes)
+                    }
+                    result.append(base, count: received)
+                }
+            }
+            return result
+        }
     }
 
     static func connectSocket(path: String, timeoutSeconds: Int) throws -> Int32 {
@@ -139,6 +183,7 @@ public enum IPCTransport {
         guard fd >= 0 else {
             throw IPCTransportError.systemError("Could not create Unix socket", errno: errno)
         }
+        setCloseOnExec(fd: fd)
         configureSocketTimeouts(fd: fd, seconds: timeoutSeconds)
 
         let result = withUnsafePointer(to: &addr) { ptr in
@@ -163,19 +208,27 @@ public final class LocalIPCServer: @unchecked Sendable {
 
     @TaskLocal private static var activeRequestContext: (serverID: ObjectIdentifier, fd: Int32)?
 
-    private static let maxConcurrentClients = 16
+    static let maxConcurrentClients = 16
 
     public let socketPath: String
     private let handler: RequestHandler
     private let lock = NSLock()
+    private let acceptQueue = DispatchQueue(label: "BarX.IPC.Accept", qos: .userInitiated)
     private let clientQueue = DispatchQueue(label: "BarX.IPC.Clients", qos: .userInitiated, attributes: .concurrent)
     private var listeningFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
     private var ownsSocketFile = false
+    private var isStarting = false
     private var isStopping = false
     private var generation: UInt64 = 0
     private var activeClientFDs: Set<Int32> = []
     private var gracefulReplyFDs: Set<Int32> = []
-    private var acceptThread: Thread?
+
+    var activeClientCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeClientFDs.count
+    }
 
     public init(socketPath: String = IPCTransport.defaultSocketPath, handler: @escaping RequestHandler) {
         self.socketPath = socketPath
@@ -184,13 +237,24 @@ public final class LocalIPCServer: @unchecked Sendable {
 
     public func start() throws {
         lock.lock()
-        guard listeningFD < 0 else {
+        guard listeningFD < 0, !isStarting else {
             lock.unlock()
             return
         }
+        isStarting = true
         isStopping = false
         generation &+= 1
+        let startGen = generation
         lock.unlock()
+
+        var committed = false
+        defer {
+            if !committed {
+                lock.lock()
+                isStarting = false
+                lock.unlock()
+            }
+        }
 
         var (addr, addrLen) = try IPCTransport.makeSockAddr(path: socketPath)
 
@@ -228,6 +292,10 @@ public final class LocalIPCServer: @unchecked Sendable {
         guard fd >= 0 else {
             throw IPCTransportError.systemError("Could not create listening socket", errno: errno)
         }
+        IPCTransport.setCloseOnExec(fd: fd)
+        // Inherit SO_NOSIGPIPE onto every accepted socket at kernel creation time, even if a
+        // client disconnects before accept() runs.
+        _ = IPCTransport.setNoSigPipe(fd: fd)
 
         let bindResult = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
@@ -254,17 +322,34 @@ public final class LocalIPCServer: @unchecked Sendable {
             throw IPCTransportError.systemError("Could not listen on socket \(socketPath)", errno: code)
         }
 
-        lock.lock()
-        listeningFD = fd
-        ownsSocketFile = true
-        let thread = Thread { [weak self] in
-            self?.runAcceptLoop(listeningFD: fd)
-        }
-        thread.name = "BarX.IPC.Accept"
-        acceptThread = thread
-        lock.unlock()
+        IPCTransport.setNonBlocking(fd: fd, enabled: true)
 
-        thread.start()
+        lock.lock()
+        if isStopping || generation != startGen {
+            isStarting = false
+            committed = true
+            lock.unlock()
+            close(fd)
+            _ = unlink(socketPath)
+            return
+        }
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainAcceptLoop(listeningFD: fd, startGeneration: startGen)
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+
+        listeningFD = fd
+        acceptSource = source
+        ownsSocketFile = true
+        isStarting = false
+        committed = true
+        // Resume inside the lock so stop() can never cancel a suspended DispatchSource.
+        source.resume()
+        lock.unlock()
     }
 
     public func stop() {
@@ -278,24 +363,23 @@ public final class LocalIPCServer: @unchecked Sendable {
         lock.lock()
         isStopping = true
         generation &+= 1
-        let fd = listeningFD
+        let source = acceptSource
+        acceptSource = nil
         let shouldUnlink = ownsSocketFile
-        var clientsToClose = activeClientFDs
-        if let callerFD, clientsToClose.remove(callerFD) != nil {
-            gracefulReplyFDs.insert(callerFD)
-        }
         listeningFD = -1
         ownsSocketFile = false
-        acceptThread = nil
+        // Shut down active client sockets under lock so finishClientFD cannot close and let
+        // another thread reuse the same FD number before shutdown() executes.
+        for cfd in activeClientFDs {
+            if cfd == callerFD {
+                gracefulReplyFDs.insert(cfd)
+            } else {
+                _ = shutdown(cfd, SHUT_RDWR)
+            }
+        }
         lock.unlock()
 
-        if fd >= 0 {
-            _ = shutdown(fd, SHUT_RDWR)
-            close(fd)
-        }
-        for cfd in clientsToClose {
-            _ = shutdown(cfd, SHUT_RDWR)
-        }
+        source?.cancel()
         if shouldUnlink {
             _ = unlink(socketPath)
         }
@@ -319,13 +403,15 @@ public final class LocalIPCServer: @unchecked Sendable {
 
     private func finishClientFD(_ fd: Int32) {
         lock.lock()
-        activeClientFDs.remove(fd)
+        let removed = activeClientFDs.remove(fd) != nil
         gracefulReplyFDs.remove(fd)
         lock.unlock()
-        close(fd)
+        if removed {
+            close(fd)
+        }
     }
 
-    private func runAcceptLoop(listeningFD: Int32) {
+    private func drainAcceptLoop(listeningFD: Int32, startGeneration: UInt64) {
         while true {
             var clientAddr = sockaddr_un()
             var clientLen = socklen_t(MemoryLayout<sockaddr_un>.size)
@@ -339,20 +425,17 @@ public final class LocalIPCServer: @unchecked Sendable {
                 if code == EINTR {
                     continue
                 }
-                lock.lock()
-                let stopping = isStopping
-                lock.unlock()
-                if stopping || code == EBADF || code == EINVAL || code == ENOTSOCK || code == EOPNOTSUPP {
-                    return
-                }
-                usleep(50_000)
-                continue
+                return
             }
 
+            IPCTransport.setCloseOnExec(fd: clientFD)
+            // BSD/macOS accept() inherits O_NONBLOCK from the listening socket; restore blocking I/O
+            // for SO_RCVTIMEO/SO_SNDTIMEO client reads and writes.
+            IPCTransport.setNonBlocking(fd: clientFD, enabled: false)
+
             lock.lock()
-            let stopping = isStopping
+            let stopping = isStopping || generation != startGeneration
             let atCapacity = activeClientFDs.count >= Self.maxConcurrentClients
-            let acceptedGen = generation
             if !stopping && !atCapacity {
                 activeClientFDs.insert(clientFD)
             }
@@ -369,7 +452,7 @@ public final class LocalIPCServer: @unchecked Sendable {
                     close(clientFD)
                     return
                 }
-                self.handleClientBlocking(fd: clientFD, generation: acceptedGen, handler: handler)
+                self.handleClientBlocking(fd: clientFD, generation: startGeneration, handler: handler)
             }
         }
     }

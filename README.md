@@ -23,22 +23,6 @@ white icon and does not allow hiding it rootless. Agents pointed at this repo fo
 [Hiding the macOS 27.3/27.4 Protection Override indicator](#hiding-the-macos-273274-protection-override-indicator)
 for details.
 
-## What changed in v2
-
-* Replaced the fixed visible-count cutoff and dropdown `NSMenu` with three per-app visibility tiers:
-  `visible`, `hidden`, and `always-hidden`.
-* Added a floating Liquid Glass reveal panel (with `.ultraThinMaterial` fallback on macOS 15) and
-  inline Quick Search (`⌥⌘K`).
-* Added the `barx` CLI and a local Unix-socket IPC server with same-UID peer auth.
-* Added a clock-zone fix so clicking the clock still opens Notification Center while icons are hidden.
-* Expanded the allowed system item range from `0..<64` to `0..<256` and filtered phantom icons disabled
-  in System Settings > Menu Bar.
-* Added an optional toggle and standalone script (`scripts/hide-ax-indicator.sh`) to hide the macOS
-  27.3/27.4 Accessibility Protection Override Live Activity pill (and fallback icon on 27.3) without
-  sudo or SIP changes.
-* Switched packaging to Developer ID Application priority with Hardened Runtime, an app icon, and a
-  notarization script.
-
 ## Features
 
 * **Three-tier rules.** Assign each app to `visible`, `hidden`, or `always-hidden` in Settings or via
@@ -118,16 +102,9 @@ Full commands, wire protocol, config keys, exit codes, and security details live
 ## Hiding the macOS 27.3/27.4 Protection Override indicator
 
 Older beta workarounds (`AX_TRANSPARENCY_INDICATOR` and `AppAuthorizationRecords`) stopped working in
-macOS 27.3 release. This repo includes a standalone, rootless script that hides the blue Live
-Activity pill without sudo or SIP changes:
-
-```sh
-./scripts/hide-ax-indicator.sh status --json
-./scripts/hide-ax-indicator.sh --dry-run
-./scripts/hide-ax-indicator.sh grant   # only if macOS blocks preference access
-./scripts/hide-ax-indicator.sh hide
-./scripts/hide-ax-indicator.sh restore
-```
+macOS 27.3 release. The standalone, rootless `scripts/hide-ax-indicator.sh` script shown in the
+[quickstart](#quickstart-hide-the-macos-273274-ax-indicator) hides the blue Live Activity pill
+without sudo or SIP changes.
 
 Behavior differs between macOS 27.3 and 27.4+:
 
@@ -195,8 +172,9 @@ data on Control Center mode. See [docs/decisions.md](docs/decisions.md) for the 
 ## Develop
 
 ```sh
-swift build
 swift test
+./scripts/test-hide-ax-indicator.sh
+CONFIGURATION=debug ./scripts/build-app.sh
 ```
 
 `BarXCore` holds the visibility model, allow-list planner, Control Center plist parser, layout and

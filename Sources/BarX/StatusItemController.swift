@@ -13,6 +13,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var trackingArea: NSTrackingArea?
     private var lastClickTime: TimeInterval = 0
     private var isObserving = true
+    private var lastSymbolName: String?
+    private var lastToolTip: String?
 
     init(
         manager: MenuBarManager,
@@ -76,14 +78,21 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         guard let button = statusItem.button else { return }
         let active = manager.isExpanded || manager.isFloatingBarVisible
         let symbolName = symbolName(for: manager.config.iconStyle, active: active)
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
-        let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "BarX")?
-            .withSymbolConfiguration(config)
-        image?.isTemplate = true
-        button.image = image
+        if symbolName != lastSymbolName {
+            let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .semibold)
+            let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "BarX")?
+                .withSymbolConfiguration(config)
+            image?.isTemplate = true
+            button.image = image
+            lastSymbolName = symbolName
+        }
         let hiddenTotal = manager.hiddenApps.count + manager.alwaysHiddenApps.count
         let hiddenSuffix = hiddenTotal > 0 ? " (\(hiddenTotal) hidden)" : ""
-        button.toolTip = "BarX\(hiddenSuffix) - \(manager.config.toggleHotKey.displayString) to toggle, \(manager.config.searchHotKey.displayString) to search"
+        let toolTip = "BarX\(hiddenSuffix) - \(manager.config.toggleHotKey.displayString) to toggle, \(manager.config.searchHotKey.displayString) to search"
+        if toolTip != lastToolTip {
+            button.toolTip = toolTip
+            lastToolTip = toolTip
+        }
     }
 
     private func symbolName(for style: StatusIconStyle, active: Bool) -> String {

@@ -17,9 +17,10 @@ enum PointerEvents {
     /// Returns true when `point` (global CG coordinates, top-left origin) lies inside any screen's menu bar band.
     static func isPointInMenuBar(_ point: CGPoint) -> Bool {
         guard point.x.isFinite, point.y.isFinite else { return false }
-        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+        let screens = NSScreen.screens
+        let primaryHeight = screens.first(where: { $0.frame.origin == .zero })?.frame.height
             ?? CGDisplayBounds(CGMainDisplayID()).height
-        for screen in NSScreen.screens {
+        for screen in screens {
             let frame = screen.frame
             let visible = screen.visibleFrame
             let cgMinX = frame.minX

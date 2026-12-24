@@ -125,4 +125,90 @@ struct ConfigStoreTests {
         #expect(decoded.schemaVersion == BarXConfig.currentSchemaVersion)
         #expect(decoded.defaultVisibility == .hidden)
     }
+
+    @Test func skipsRedundantDiskWritesWhenContentUnchangedAndRepairsPermissions() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let configURL = dir.appendingPathComponent("cfg/config.json")
+        let configStore = BarXConfigStore(url: configURL)
+        let config = BarXConfig(autoRehideSeconds: 12, clockZoneWidth: 240)
+        try configStore.save(config)
+
+        var statBefore = stat()
+        #expect(lstat(configURL.path, &statBefore) == 0)
+
+        // Saving identical config should not replace the inode or rewrite the file.
+        try configStore.save(config)
+        var statAfter = stat()
+        #expect(lstat(configURL.path, &statAfter) == 0)
+        #expect(statBefore.st_ino == statAfter.st_ino)
+        #expect(statBefore.st_mtimespec.tv_sec == statAfter.st_mtimespec.tv_sec)
+        #expect(statBefore.st_mtimespec.tv_nsec == statAfter.st_mtimespec.tv_nsec)
+
+        // Loosened permissions must still be restored to 0600 without rewriting the inode.
+        #expect(chmod(configURL.path, 0o644) == 0)
+        try configStore.save(config)
+        var statRepaired = stat()
+        #expect(lstat(configURL.path, &statRepaired) == 0)
+        #expect(statRepaired.st_ino == statBefore.st_ino)
+        #expect((statRepaired.st_mode & 0o7777) == 0o600)
+
+        // Ledger store also skips redundant writes when unchanged.
+        let ledgerURL = dir.appendingPathComponent("state/managed-hidden.json")
+        let ledgerStore = ManagedHiddenLedgerStore(url: ledgerURL)
+        try ledgerStore.save(["com.a", "com.b"])
+        var ledgerBefore = stat()
+        #expect(lstat(ledgerURL.path, &ledgerBefore) == 0)
+
+        try ledgerStore.save(["com.b", "com.a"])
+        var ledgerAfter = stat()
+        #expect(lstat(ledgerURL.path, &ledgerAfter) == 0)
+        #expect(ledgerBefore.st_ino == ledgerAfter.st_ino)
+        #expect((ledgerAfter.st_mode & 0o7777) == 0o600)
+    }
+
+    @Test func guardsOutOfRangeAndNonFiniteNumericFieldsOnDecode() throws {
+        let outOfRangeJSON = Data(#"{"autoRehideSeconds":-5,"clockZoneWidth":5000,"defaultVisibility":"hidden"}"#.utf8)
+        let decoded1 = try JSONDecoder().decode(BarXConfig.self, from: outOfRangeJSON)
+        #expect(decoded1.autoRehideSeconds == BarXConfig().autoRehideSeconds)
+        #expect(decoded1.clockZoneWidth == BarXConfig().clockZoneWidth)
+        #expect(decoded1.defaultVisibility == .hidden)
+
+        let boundaryJSON = Data(#"{"autoRehideSeconds":0,"clockZoneWidth":140}"#.utf8)
+        let boundaryLow = try JSONDecoder().decode(BarXConfig.self, from: boundaryJSON)
+        #expect(boundaryLow.autoRehideSeconds == 0)
+        #expect(boundaryLow.clockZoneWidth == 140)
+
+        let boundaryHighJSON = Data(#"{"autoRehideSeconds":300,"clockZoneWidth":360}"#.utf8)
+        let boundaryHigh = try JSONDecoder().decode(BarXConfig.self, from: boundaryHighJSON)
+        #expect(boundaryHigh.autoRehideSeconds == 300)
+        #expect(boundaryHigh.clockZoneWidth == 360)
+
+        // Verify true NaN / +Inf / -Inf via JSON non-conforming float strategy and PropertyListDecoder.
+        let nonConformingDecoder = JSONDecoder()
+        nonConformingDecoder.nonConformingFloatDecodingStrategy = .convertFromString(
+            positiveInfinity: "Inf",
+            negativeInfinity: "-Inf",
+            nan: "NaN"
+        )
+        for bad in ["\"NaN\"", "\"Inf\"", "\"-Inf\""] {
+            let json = Data("{\"autoRehideSeconds\":\(bad),\"clockZoneWidth\":\(bad)}".utf8)
+            let decoded = try nonConformingDecoder.decode(BarXConfig.self, from: json)
+            #expect(decoded.autoRehideSeconds == BarXConfig().autoRehideSeconds)
+            #expect(decoded.clockZoneWidth == BarXConfig().clockZoneWidth)
+        }
+
+        let plistWithNonFinite = try PropertyListSerialization.data(
+            fromPropertyList: [
+                "autoRehideSeconds": Double.nan,
+                "clockZoneWidth": Double.infinity,
+            ],
+            format: .binary,
+            options: 0
+        )
+        let decodedPlist = try PropertyListDecoder().decode(BarXConfig.self, from: plistWithNonFinite)
+        #expect(decodedPlist.autoRehideSeconds == BarXConfig().autoRehideSeconds)
+        #expect(decodedPlist.clockZoneWidth == BarXConfig().clockZoneWidth)
+    }
 }

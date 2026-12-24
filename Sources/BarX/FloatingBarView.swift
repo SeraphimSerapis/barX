@@ -48,18 +48,22 @@ struct FloatingBarView: View {
     }
 
     var body: some View {
+        let apps = displayedApps
+        let searching = isSearching
+        let alwaysHiddenCount = searching ? 0 : manager.alwaysHiddenApps.count
+
         VStack(alignment: .leading, spacing: 8) {
             searchHeader
 
-            if displayedApps.isEmpty && (isSearching || manager.alwaysHiddenApps.isEmpty) {
+            if apps.isEmpty && (searching || alwaysHiddenCount == 0) {
                 emptyState
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(Array(displayedApps.enumerated()), id: \.element.id) { index, app in
+                        ForEach(Array(apps.enumerated()), id: \.element.id) { index, app in
                             FloatingBarTile(
                                 app: app,
-                                isSelected: isSearching && index == selectedIndex,
+                                isSelected: searching && index == selectedIndex,
                                 isHovered: hoveredBundleID == app.bundleID,
                                 onActivate: { activateApp(app) },
                                 onSetTier: { tier in manager.setVisibility(bundleID: app.bundleID, tier: tier) }
@@ -69,8 +73,8 @@ struct FloatingBarView: View {
                             }
                         }
 
-                        if !isSearching && !manager.alwaysHiddenApps.isEmpty {
-                            alwaysHiddenFoldButton
+                        if !searching && alwaysHiddenCount > 0 {
+                            alwaysHiddenFoldButton(count: alwaysHiddenCount)
                         }
                     }
                     .padding(.horizontal, 2)
@@ -206,7 +210,7 @@ struct FloatingBarView: View {
         .padding(.horizontal, 4)
     }
 
-    private var alwaysHiddenFoldButton: some View {
+    private func alwaysHiddenFoldButton(count: Int) -> some View {
         Button {
             if reduceMotion {
                 showAlwaysHidden.toggle()
@@ -221,7 +225,7 @@ struct FloatingBarView: View {
                     .font(.system(size: 18, weight: .regular))
                     .foregroundStyle(.secondary)
                     .frame(width: 28, height: 28)
-                Text(showAlwaysHidden ? "Less" : "+\(manager.alwaysHiddenApps.count)")
+                Text(showAlwaysHidden ? "Less" : "+\(count)")
                     .font(.system(size: 10.5, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

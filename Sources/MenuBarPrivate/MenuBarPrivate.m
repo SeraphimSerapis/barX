@@ -20,10 +20,8 @@ static NSString *const BXAssertionClassName = @"MBAssessmentModeAssertion";
 
 static const char *const BXAccessibilityLibPath = "/usr/lib/libAccessibility.dylib";
 
-typedef Boolean (*BXAXLiveActivityGetter)(CFStringRef clientID);
 typedef void (*BXAXLiveActivitySetter)(CFStringRef clientID, Boolean hidden);
 
-static BXAXLiveActivityGetter gLiveActivityGetter = NULL;
 static BXAXLiveActivitySetter gLiveActivitySetter = NULL;
 
 // Declared, never implemented: lets ARC apply init-family and block ownership rules to the private
@@ -41,16 +39,6 @@ static NSError *BXError(NSString *reason) {
                            userInfo:@{NSLocalizedDescriptionKey : reason}];
 }
 
-// Apple's own items (clock, Wi-Fi, Control Center, Screen Mirroring, ...) are addressed by number
-// rather than bundle. Unknown numbers are ignored, so 0..<256 keeps all of them visible on macOS 27.
-static NSArray<NSNumber *> *BXSystemItems(void) {
-    NSMutableArray<NSNumber *> *items = [NSMutableArray arrayWithCapacity:256];
-    for (NSInteger i = 0; i < 256; i++) {
-        [items addObject:@(i)];
-    }
-    return items;
-}
-
 static void BXLoadProtectionOverrideSymbols(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -58,8 +46,6 @@ static void BXLoadProtectionOverrideSymbols(void) {
       if (!handle) {
           return;
       }
-      gLiveActivityGetter =
-          (BXAXLiveActivityGetter)dlsym(handle, "_AXAPIUsageLiveActivityHiddenForClient");
       gLiveActivitySetter =
           (BXAXLiveActivitySetter)dlsym(handle, "_AXAPIUsageSetLiveActivityHiddenForClient");
     });
@@ -81,11 +67,6 @@ BOOL BXMenuBarAllowListIsAvailable(void) {
           [assertion instancesRespondToSelector:@selector(invalidate)];
     });
     return available;
-}
-
-void BXMenuBarAllowListActivate(NSArray<NSString *> *bundleIdentifiers,
-                                void (^completion)(id _Nullable token, NSError *_Nullable error)) {
-    BXMenuBarAllowListActivateWithSystemItems(BXSystemItems(), bundleIdentifiers, completion);
 }
 
 void BXMenuBarAllowListActivateWithSystemItems(
@@ -128,17 +109,6 @@ void BXMenuBarAllowListInvalidate(id token) {
 BOOL BXProtectionOverrideIsAvailable(void) {
     BXLoadProtectionOverrideSymbols();
     return gLiveActivitySetter != NULL;
-}
-
-BOOL BXProtectionOverrideIsLiveActivityHidden(NSString *clientID) {
-    if (clientID.length == 0) {
-        return NO;
-    }
-    BXLoadProtectionOverrideSymbols();
-    if (!gLiveActivityGetter) {
-        return NO;
-    }
-    return gLiveActivityGetter((__bridge CFStringRef)clientID) != 0;
 }
 
 BOOL BXProtectionOverrideSetLiveActivityHidden(NSString *clientID, BOOL hidden) {

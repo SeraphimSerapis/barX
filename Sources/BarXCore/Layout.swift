@@ -16,9 +16,25 @@ public struct ItemKey: Hashable, Sendable, CustomStringConvertible {
 
 /// Menu bar geometry and Quick Search matching helpers.
 public enum Layout {
-    /// Returns true when `frame` is empty, null, clipped outside `menuBarBounds`, or occluded by `notchRect`.
+    private static func isFiniteRect(_ rect: CGRect) -> Bool {
+        !rect.isNull
+            && !rect.isInfinite
+            && rect.origin.x.isFinite
+            && rect.origin.y.isFinite
+            && rect.size.width.isFinite
+            && rect.size.height.isFinite
+            && rect.minX.isFinite
+            && rect.maxX.isFinite
+            && rect.minY.isFinite
+            && rect.maxY.isFinite
+    }
+
+    /// Returns true when `frame` is empty, null, non-finite, inverted, clipped outside `menuBarBounds`, or occluded by `notchRect`.
     public static func isLikelyOffScreenOrNotched(_ frame: CGRect, menuBarBounds: CGRect, notchRect: CGRect? = nil) -> Bool {
-        if frame.isNull || frame.isEmpty || menuBarBounds.isNull || menuBarBounds.isEmpty {
+        if !isFiniteRect(frame) || frame.size.width <= 0 || frame.size.height <= 0 {
+            return true
+        }
+        if !isFiniteRect(menuBarBounds) || menuBarBounds.size.width <= 0 || menuBarBounds.size.height <= 0 {
             return true
         }
         if frame.minX < menuBarBounds.minX || frame.maxX > menuBarBounds.maxX {
@@ -27,8 +43,13 @@ public enum Layout {
         if frame.maxY <= menuBarBounds.minY || frame.minY >= menuBarBounds.maxY {
             return true
         }
-        if let notchRect, !notchRect.isNull, !notchRect.isEmpty, frame.intersects(notchRect) {
-            return true
+        if let notchRect, !notchRect.isNull {
+            if !isFiniteRect(notchRect) || notchRect.size.width < 0 || notchRect.size.height < 0 {
+                return true
+            }
+            if notchRect.size.width > 0 && notchRect.size.height > 0 && frame.intersects(notchRect) {
+                return true
+            }
         }
         return false
     }
@@ -55,16 +76,42 @@ public enum Layout {
         return [nameScore, bundleScore, segmentScore, detailScore].compactMap { $0 }.max()
     }
 
+    private static func boundedDistance(in string: String, to target: String.Index, upTo limit: Int) -> Int {
+        var idx = string.startIndex
+        var count = 0
+        while idx < target && count < limit {
+            idx = string.index(after: idx)
+            count += 1
+        }
+        return count
+    }
+
+    private static func boundedExtraCount(haystack: String, needle: String, upTo limit: Int) -> Int {
+        var hIdx = haystack.startIndex
+        var nIdx = needle.startIndex
+        while hIdx < haystack.endIndex && nIdx < needle.endIndex {
+            hIdx = haystack.index(after: hIdx)
+            nIdx = needle.index(after: nIdx)
+        }
+        var extra = 0
+        while hIdx < haystack.endIndex && extra < limit {
+            hIdx = haystack.index(after: hIdx)
+            extra += 1
+        }
+        return extra
+    }
+
     private static func fieldScore(needle: String, haystack: String, weight: Int) -> Int? {
         guard !haystack.isEmpty else { return nil }
         if haystack == needle {
             return weight + 200
         }
         if haystack.hasPrefix(needle) {
-            return weight + 150 - min(50, haystack.count - needle.count)
+            let extra = boundedExtraCount(haystack: haystack, needle: needle, upTo: 50)
+            return weight + 150 - extra
         }
         if let range = haystack.range(of: needle) {
-            let offset = haystack.distance(from: haystack.startIndex, to: range.lowerBound)
+            let offset = boundedDistance(in: haystack, to: range.lowerBound, upTo: 40)
             let isBoundary: Bool
             if range.lowerBound == haystack.startIndex {
                 isBoundary = true
@@ -72,10 +119,11 @@ public enum Layout {
                 let prev = haystack[haystack.index(before: range.lowerBound)]
                 isBoundary = prev == " " || prev == "." || prev == "-" || prev == "_" || prev == "/"
             }
-            return weight + (isBoundary ? 110 : 70) - min(40, offset)
+            return weight + (isBoundary ? 110 : 70) - offset
         }
 
         // Ordered subsequence match with bonus for consecutive characters and word boundaries.
+        let maxBonus = weight / 2 + 40
         var hIndex = haystack.startIndex
         var prevMatch: String.Index?
         var bonus = 0
@@ -83,19 +131,22 @@ public enum Layout {
             guard let found = haystack[hIndex...].firstIndex(of: ch) else {
                 return nil
             }
-            if let prev = prevMatch, haystack.index(after: prev) == found {
-                bonus += 8
-            } else if found == haystack.startIndex {
-                bonus += 6
-            } else {
-                let before = haystack[haystack.index(before: found)]
-                if before == " " || before == "." || before == "-" || before == "_" || before == "/" {
-                    bonus += 6
+            if bonus < maxBonus {
+                if let prev = prevMatch, haystack.index(after: prev) == found {
+                    bonus = min(maxBonus, bonus + 8)
+                } else if found == haystack.startIndex {
+                    bonus = min(maxBonus, bonus + 6)
+                } else {
+                    let before = haystack[haystack.index(before: found)]
+                    if before == " " || before == "." || before == "-" || before == "_" || before == "/" {
+                        bonus = min(maxBonus, bonus + 6)
+                    }
                 }
             }
             prevMatch = found
             hIndex = haystack.index(after: found)
         }
-        return max(1, weight / 3 + bonus - min(30, haystack.count - needle.count))
+        let extra = boundedExtraCount(haystack: haystack, needle: needle, upTo: 30)
+        return max(1, weight / 3 + bonus - extra)
     }
 }

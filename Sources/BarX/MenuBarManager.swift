@@ -55,7 +55,6 @@ enum RevealError: LocalizedError {
 @Observable
 final class MenuBarManager {
     private(set) var config: BarXConfig
-    private(set) var knownApps: [String: ManagedApp] = [:]
     private(set) var managedThirdPartyApps: [ManagedApp] = []
     private(set) var disallowedBySystemSettings: Set<String> = []
     private(set) var isTrusted = AXIsProcessTrusted()
@@ -64,9 +63,7 @@ final class MenuBarManager {
     private(set) var isExpanded = true
     private(set) var includeAlwaysHidden = false
     private(set) var isFloatingBarVisible = false
-    private(set) var floatingBarFocusSearch = false
     private(set) var clockZoneActive = false
-    private(set) var isBusy = false
     private(set) var statusMessage: String?
     private(set) var ipcServerActive = false
     private(set) var ipcSocketPath: String = IPCTransport.defaultSocketPath
@@ -105,14 +102,11 @@ final class MenuBarManager {
         token?.isValid == true || !managedHiddenBundles.isEmpty
     }
 
-    var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? BarXVersion.current
-    }
-
     var appBuildVersion: String {
         BarXVersion.bundleDisplayVersion(infoDictionary: Bundle.main.infoDictionary)
     }
 
+    @ObservationIgnored private var knownApps: [String: ManagedApp] = [:]
     @ObservationIgnored private let configStore: BarXConfigStore
     @ObservationIgnored private let managedHiddenStore: ManagedHiddenLedgerStore
     @ObservationIgnored private var managedHiddenBundles: Set<String> = []
@@ -207,10 +201,13 @@ final class MenuBarManager {
         if !isTrusted {
             requestAccessibility()
             trustPollTask = Task { [weak self] in
+                let startedAt = ContinuousClock.now
                 while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(1))
+                    let interval: Duration = (ContinuousClock.now - startedAt) < .seconds(30) ? .seconds(1) : .seconds(5)
+                    try? await Task.sleep(for: interval)
                     guard !Task.isCancelled, let self else { return }
                     if AXIsProcessTrusted() {
+                        self.trustPollTask = nil
                         self.isTrusted = true
                         await self.rescan()
                         await self.collapse(rescanIfNeeded: false)
@@ -311,7 +308,8 @@ final class MenuBarManager {
         hasMenuBarAccess = protectionService.hasControlCenterAccess
         let becameMenuBarAccessible = !hadMenuBarAccess && hasMenuBarAccess
         Task { @MainActor [weak self] in
-            self?.protectionStatus = await self?.protectionService.statusAsync() ?? self!.protectionStatus
+            guard let self else { return }
+            self.protectionStatus = await self.protectionService.statusAsync()
         }
         if becameMenuBarAccessible && !managedHiddenBundles.isEmpty {
             restoreAllManagedHiddenSync()
@@ -488,9 +486,8 @@ final class MenuBarManager {
         }
     }
 
-    func setFloatingBarVisibility(visible: Bool, focusSearch: Bool = false) {
+    func setFloatingBarVisibility(visible: Bool) {
         isFloatingBarVisible = visible
-        floatingBarFocusSearch = visible && focusSearch
         if visible {
             autoRehideTask?.cancel()
             autoRehideTask = nil
@@ -560,9 +557,9 @@ final class MenuBarManager {
 
         if rescanIfNeeded {
             if hidingBackend == .controlCenter {
-                await rescan(includeAXInventory: false)
+                await rescan(includeAXInventory: false, syncProtectionIndicator: false)
             } else if token == nil {
-                await rescan(includeAXInventory: true)
+                await rescan(includeAXInventory: true, syncProtectionIndicator: false)
             }
         }
         return await applyAllowList()
@@ -570,7 +567,7 @@ final class MenuBarManager {
 
     // MARK: - Scanning & State Merge
 
-    func rescan(includeAXInventory: Bool = true) async {
+    func rescan(includeAXInventory: Bool = true, syncProtectionIndicator: Bool = true) async {
         isTrusted = AXIsProcessTrusted()
         if let trackedData = protectionService.readControlCenterTrackedData(),
            let disallowed = ControlCenterAllowlist.disallowedBundleIDs(fromTrackedData: trackedData) {
@@ -590,7 +587,7 @@ final class MenuBarManager {
             )
             liveItemsByBundle = liveItemsByBundle.filter { runningIDs.contains($0.key) }
         }
-        if config.hideProtectionIndicator {
+        if syncProtectionIndicator && config.hideProtectionIndicator {
             let currentProtection = await protectionService.statusAsync()
             let hasUnhiddenClient = currentProtection.activeClients.contains { client in
                 currentProtection.liveActivityHiddenByClient[client.id] != true
@@ -638,7 +635,7 @@ final class MenuBarManager {
         allBundleIDs.formUnion(config.appRules.keys)
 
         let existing = knownApps
-        let screenSnapshot = MenuBarInventory.screenSnapshot()
+        let screenSnapshot = liveItemsByBundle.isEmpty ? nil : MenuBarInventory.screenSnapshot()
         var merged: [String: ManagedApp] = [:]
 
         for bundleID in allBundleIDs {
@@ -656,10 +653,15 @@ final class MenuBarManager {
 
             let firstLive = liveItems.first
             let detail = firstLive?.title.flatMap { $0 == appName ? nil : $0 } ?? prev?.detail
-            let icon = runningApp?.icon ?? prev?.icon ?? Self.iconForBundleID(bundleID)
+            let icon: NSImage?
+            if isApple || isOwnApp {
+                icon = nil
+            } else {
+                icon = prev?.icon ?? runningApp?.icon ?? Self.iconForBundleID(bundleID)
+            }
             let lastFrame = firstLive?.frame ?? prev?.lastFrame
             let offScreen: Bool
-            if let frame = firstLive?.frame {
+            if let frame = firstLive?.frame, let screenSnapshot {
                 let (bounds, notchRect) = screenSnapshot.boundsAndNotch(for: CGPoint(x: frame.midX, y: frame.midY))
                 offScreen = Layout.isLikelyOffScreenOrNotched(frame, menuBarBounds: bounds, notchRect: notchRect)
             } else {
@@ -1053,12 +1055,14 @@ final class MenuBarManager {
         // Persist the UNION of previous and proposed managed sets BEFORE modifying Control Center.
         // Abort if the ledger cannot be persisted so no restriction can ever become unrecoverable.
         let inflight = managedHiddenBundles.union(nextManaged)
-        do {
-            try managedHiddenStore.save(inflight)
-        } catch {
-            let message = "Could not persist recovery ledger: \(error.localizedDescription). Refusing to modify Menu Bar preferences."
-            statusMessage = message
-            return message
+        if inflight != managedHiddenBundles || !FileManager.default.fileExists(atPath: managedHiddenStore.url.path) {
+            do {
+                try managedHiddenStore.save(inflight)
+            } catch {
+                let message = "Could not persist recovery ledger: \(error.localizedDescription). Refusing to modify Menu Bar preferences."
+                statusMessage = message
+                return message
+            }
         }
 
         guard let updatedData = ControlCenterAllowlist.updatingTrackedData(trackedData, updates: updates) else {
@@ -1080,7 +1084,7 @@ final class MenuBarManager {
         managedHiddenBundles = nextManaged
         if nextManaged.isEmpty {
             managedHiddenStore.clear()
-        } else {
+        } else if nextManaged != inflight {
             try? managedHiddenStore.save(nextManaged)
         }
         if !hasMenuBarAccess {
@@ -1430,7 +1434,7 @@ final class MenuBarManager {
         refreshTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, let self else { return }
-            await self.rescan(includeAXInventory: false)
+            await self.rescan(includeAXInventory: false, syncProtectionIndicator: false)
             if self.revealTask == nil && !self.clockZoneActive && !self.isExpanded {
                 _ = await self.applyAllowList()
             }
@@ -1819,6 +1823,7 @@ final class MenuBarManager {
     private func mutateConfig(_ transform: (inout BarXConfig) -> Void) -> String? {
         var next = config
         transform(&next)
+        guard next != config else { return nil }
         do {
             try configStore.save(next)
             config = next
