@@ -17,12 +17,9 @@ final class GlobalHotKey {
     private static var nextTokenID: UInt32 = 1
 
     private let tokenID: UInt32
-    private var toggleRef: EventHotKeyRef?
-    private var searchRef: EventHotKeyRef?
     private(set) var toggleRegistered = false
     private(set) var searchRegistered = false
     nonisolated(unsafe) private var registeredRefs: [UInt32: EventHotKeyRef] = [:]
-    private let onAction: @MainActor (Action) -> Void
 
     private static var idToAction: [UInt32: (ObjectIdentifier, Action)] = [:]
 
@@ -33,7 +30,6 @@ final class GlobalHotKey {
     ) {
         self.tokenID = Self.nextTokenID
         Self.nextTokenID &+= 1
-        self.onAction = onAction
         Self.activeHandlers[ObjectIdentifier(self)] = onAction
         Self.installHandlerIfNeeded()
         update(toggle: toggle, search: search)
@@ -68,10 +64,8 @@ final class GlobalHotKey {
         Self.idToAction[hotKeyNumericID] = (ObjectIdentifier(self), action)
         switch action {
         case .toggle:
-            toggleRef = ref
             toggleRegistered = true
         case .search:
-            searchRef = ref
             searchRegistered = true
         }
     }
@@ -82,8 +76,6 @@ final class GlobalHotKey {
             Self.idToAction.removeValue(forKey: numericID)
         }
         registeredRefs.removeAll()
-        toggleRef = nil
-        searchRef = nil
         toggleRegistered = false
         searchRegistered = false
     }

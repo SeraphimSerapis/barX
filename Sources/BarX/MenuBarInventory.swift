@@ -263,12 +263,6 @@ enum MenuBarInventory {
         screenSnapshot().boundsAndNotch(for: point)
     }
 
-    /// Union menu bar bounds in CG global coordinates (top-left origin) across connected displays.
-    @MainActor
-    static func menuBarBounds(for point: CGPoint? = nil) -> CGRect {
-        menuBarBoundsAndNotch(for: point).bounds
-    }
-
     private static func scanApp(_ target: AppScanTarget) -> [ScannedMenuBarItem] {
         let appElement = AXUIElementCreateApplication(target.pid)
         AXUIElementSetMessagingTimeout(appElement, perAppTimeoutSeconds)
