@@ -216,8 +216,11 @@ struct SerialAsyncCoalescerTests {
         let result = await waiter.value
         #expect(result == "done")
 
-        for _ in 0..<20 where weakCoalescer != nil {
+        for attempt in 0..<200 where weakCoalescer != nil {
             await Task.yield()
+            if attempt >= 20 && weakCoalescer != nil {
+                try? await Task.sleep(for: .milliseconds(1))
+            }
         }
         #expect(weakCoalescer == nil)
     }

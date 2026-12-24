@@ -96,10 +96,36 @@ Backup location:
 def normalize_identity_key(raw: str) -> str:
     value = raw.strip()
     if value.startswith("bundle:"):
-        return value[len("bundle:") :]
+        return value[len("bundle:") :].strip()
     if value.startswith("path:"):
-        return value[len("path:") :]
+        return value[len("path:") :].strip()
     return value
+
+
+def validate_bundle_arg(raw: str) -> str:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        raise IndicatorError("Invalid --bundle value: control characters are not allowed.")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise IndicatorError("Missing value for --bundle.")
+    if trimmed.startswith("-"):
+        raise IndicatorError(f"Invalid --bundle value '{raw}': value must not start with '-'.")
+    normalized = normalize_identity_key(trimmed)
+    if not normalized:
+        raise IndicatorError(f"Invalid --bundle value '{raw}': normalized client identifier is empty.")
+    if normalized == "*allApps":
+        raise IndicatorError("Invalid --bundle value: '*allApps' cannot be targeted.")
+    if normalized.startswith("-"):
+        raise IndicatorError(f"Invalid --bundle value '{raw}': normalized client identifier must not start with '-'.")
+    return raw
+
+
+def first_non_empty_str(mapping: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[str]:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def dedupe_preserve_order(items: List[str]) -> List[str]:
@@ -146,13 +172,9 @@ def extract_clients_from_display_state(raw_value: Any) -> List[str]:
             client = entry.get("client")
             if not isinstance(client, dict):
                 continue
-            identity_key = (
-                client.get("identityKey")
-                or client.get("clientID")
-                or client.get("bundleIdentifier")
-            )
-            if isinstance(identity_key, str) and identity_key.strip():
-                normalized = normalize_identity_key(identity_key.strip())
+            identity_key = first_non_empty_str(client, ("identityKey", "clientID", "bundleIdentifier"))
+            if identity_key is not None:
+                normalized = normalize_identity_key(identity_key)
                 if normalized and normalized != "*allApps":
                     found.append(normalized)
     usage = state.get("usage")
@@ -163,13 +185,9 @@ def extract_clients_from_display_state(raw_value: Any) -> List[str]:
             source = entry.get("source")
             if not isinstance(source, dict):
                 continue
-            identity_key = (
-                source.get("identityKey")
-                or source.get("clientID")
-                or source.get("bundleIdentifier")
-            )
-            if isinstance(identity_key, str) and identity_key.strip():
-                normalized = normalize_identity_key(identity_key.strip())
+            identity_key = first_non_empty_str(source, ("identityKey", "clientID", "bundleIdentifier"))
+            if identity_key is not None:
+                normalized = normalize_identity_key(identity_key)
                 if normalized and normalized != "*allApps":
                     found.append(normalized)
     return dedupe_preserve_order(found)
@@ -252,12 +270,24 @@ def encode_json_plist_value(value: Any) -> Dict[str, Any]:
     return {"type": "bplist_b64", "data": base64.b64encode(blob).decode("ascii")}
 
 
-def decode_json_plist_value(encoded: Any) -> Any:
-    if not isinstance(encoded, dict):
+def decode_json_plist_value(encoded: Any, *, field_name: str = "encoded value") -> Any:
+    if encoded is None:
         return None
-    if encoded.get("type") == "bplist_b64" and isinstance(encoded.get("data"), str):
-        return plistlib.loads(base64.b64decode(encoded["data"]))
-    return None
+    if not isinstance(encoded, dict):
+        raise IndicatorError(f"Malformed backup file ({field_name} must be an object).")
+    enc_type = encoded.get("type")
+    if enc_type == "none":
+        return None
+    if enc_type == "bplist_b64":
+        raw_b64 = encoded.get("data")
+        if not isinstance(raw_b64, str) or not raw_b64:
+            raise IndicatorError(f"Malformed backup file ({field_name} missing base64 data).")
+        try:
+            raw_bytes = base64.b64decode(raw_b64.encode("ascii"), validate=True)
+            return plistlib.loads(raw_bytes)
+        except Exception as exc:
+            raise IndicatorError(f"Malformed backup file (invalid {field_name} plist data): {exc}")
+    raise IndicatorError(f"Malformed backup file (unsupported {field_name} encoding '{enc_type}').")
 
 
 def read_plist_file(path: str, missing_ok: bool = True) -> Dict[str, Any]:
@@ -280,18 +310,22 @@ def read_plist_file(path: str, missing_ok: bool = True) -> Dict[str, Any]:
 
 def write_plist_file_atomic(path: str, payload: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".hide-ax-", suffix=".plist", dir=parent)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        encoded = plistlib.dumps(payload, fmt=plistlib.FMT_BINARY)
+        fd, tmp_path = tempfile.mkstemp(prefix=".hide-ax-", suffix=".plist", dir=parent)
+    except Exception as exc:
+        raise IndicatorError(f"Failed to prepare plist write for {path}: {exc}")
     try:
         with os.fdopen(fd, "wb") as fh:
-            fh.write(plistlib.dumps(payload, fmt=plistlib.FMT_BINARY))
+            fh.write(encoded)
         os.replace(tmp_path, path)
-    except Exception:
+    except Exception as exc:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        raise
+        raise IndicatorError(f"Failed to write plist {path}: {exc}")
 
 
 def load_cf() -> Tuple[Any, Any, Any]:
@@ -590,7 +624,11 @@ def delete_defaults_key_live(domain: str, key: str, current_host: bool = False) 
 
 def get_paths(fixture_dir: Optional[str]) -> Dict[str, Optional[str]]:
     if fixture_dir:
+        if "\x00" in fixture_dir:
+            raise IndicatorError("Invalid --fixture-dir: NUL bytes are not allowed.")
         base = os.path.abspath(fixture_dir)
+        if os.path.exists(base) and not os.path.isdir(base):
+            raise IndicatorError(f"Fixture path is not a directory: {base}")
         return {
             "mode": "fixture",
             "ua": os.path.join(base, "com.apple.universalaccess.plist"),
@@ -670,33 +708,66 @@ def load_backup(path: str) -> Optional[Dict[str, Any]]:
     for section in required_sections:
         if not isinstance(data.get(section), dict):
             raise IndicatorError(f"Malformed backup file (missing section '{section}'): {path}")
-    if not isinstance(data["universalaccess"].get("had_hidden_clients"), bool):
+
+    ua_sec = data["universalaccess"]
+    if not isinstance(ua_sec.get("had_hidden_clients"), bool):
         raise IndicatorError(f"Malformed backup file (missing universalaccess.had_hidden_clients): {path}")
-    if not isinstance(data["axvisual_currenthost"].get("had_visible_cc"), bool):
-        raise IndicatorError(f"Malformed backup file (missing axvisual_currenthost.had_visible_cc): {path}")
-    if not isinstance(data["axvisual_anyhost"].get("had_visible_cc"), bool):
-        raise IndicatorError(f"Malformed backup file (missing axvisual_anyhost.had_visible_cc): {path}")
-    if not isinstance(data["controlcenter"].get("had_entry"), bool):
+    for list_field in ("hidden_clients", "added_clients"):
+        val = ua_sec.get(list_field)
+        if val is not None and (not isinstance(val, list) or not all(isinstance(item, str) for item in val)):
+            raise IndicatorError(f"Malformed backup file (universalaccess.{list_field} must be a list of strings): {path}")
+
+    for ax_name in ("axvisual_currenthost", "axvisual_anyhost"):
+        ax_sec = data[ax_name]
+        managed = ax_sec.get("managed")
+        if managed is not None and not isinstance(managed, bool):
+            raise IndicatorError(f"Malformed backup file ({ax_name}.managed must be a boolean): {path}")
+        if not isinstance(ax_sec.get("had_visible_cc"), bool):
+            raise IndicatorError(f"Malformed backup file (missing {ax_name}.had_visible_cc): {path}")
+        if ax_sec.get("visible_cc") is not None:
+            decoded_vis = decode_json_plist_value(ax_sec.get("visible_cc"), field_name=f"{ax_name}.visible_cc")
+        else:
+            decoded_vis = None
+        if managed is not False and ax_sec["had_visible_cc"] and decoded_vis is None:
+            raise IndicatorError(f"Malformed backup file ({ax_name}.visible_cc missing valid encoded value): {path}")
+
+    cc_sec = data["controlcenter"]
+    for bool_field in ("managed", "had_tracked_applications", "entry_is_allowed"):
+        val = cc_sec.get(bool_field)
+        if val is not None and not isinstance(val, bool):
+            raise IndicatorError(f"Malformed backup file (controlcenter.{bool_field} must be a boolean): {path}")
+    if not isinstance(cc_sec.get("had_entry"), bool):
         raise IndicatorError(f"Malformed backup file (missing controlcenter.had_entry): {path}")
+    entry_index = cc_sec.get("entry_index")
+    if entry_index is not None and (isinstance(entry_index, bool) or not isinstance(entry_index, int)):
+        raise IndicatorError(f"Malformed backup file (controlcenter.entry_index must be an integer): {path}")
+    for dict_field in ("entry_key", "entry_value"):
+        if cc_sec.get(dict_field) is not None:
+            decoded_obj = decode_json_plist_value(cc_sec.get(dict_field), field_name=f"controlcenter.{dict_field}")
+            if decoded_obj is not None and not isinstance(decoded_obj, dict):
+                raise IndicatorError(f"Malformed backup file (controlcenter.{dict_field} must decode to a dictionary): {path}")
     return data
 
 
 def write_backup_atomic(path: str, snapshot: Dict[str, Any]) -> None:
     parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, mode=0o700, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".backup-", suffix=".json", dir=parent)
+    try:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix=".backup-", suffix=".json", dir=parent)
+    except Exception as exc:
+        raise IndicatorError(f"Failed to prepare backup write for {path}: {exc}")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(snapshot, fh, indent=2, sort_keys=True)
             fh.write("\n")
         os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, path)
-    except Exception:
+    except Exception as exc:
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
-        raise
+        raise IndicatorError(f"Failed to write backup {path}: {exc}")
 
 
 def save_backup_if_absent(path: str, snapshot: Dict[str, Any]) -> bool:
@@ -713,7 +784,7 @@ def build_status(paths: Dict[str, Optional[str]], extra_bundles: List[str]) -> D
         extract_clients_from_display_state(ua.get(UA_DISPLAY_KEY)) + extra_bundles
     )
     raw_hidden = ua.get(UA_HIDDEN_KEY)
-    hidden_clients = dedupe_preserve_order([str(x) for x in raw_hidden]) if isinstance(raw_hidden, list) else []
+    hidden_clients = dedupe_preserve_order([x for x in raw_hidden if isinstance(x, str)]) if isinstance(raw_hidden, list) else []
     hidden_set = set(hidden_clients)
     missing_clients = [cid for cid in detected if cid not in hidden_set]
 
@@ -938,7 +1009,7 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
     )
     existing_raw = ua.get(UA_HIDDEN_KEY)
     existing_hidden = (
-        dedupe_preserve_order([str(x) for x in existing_raw]) if isinstance(existing_raw, list) else []
+        dedupe_preserve_order([x for x in existing_raw if isinstance(x, str)]) if isinstance(existing_raw, list) else []
     )
     existing_norm_set = {normalize_identity_key(x) for x in existing_hidden}
     newly_added = [cid for cid in detected if cid not in existing_norm_set]
@@ -952,7 +1023,7 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
             "mode": paths["mode"],
             "universalaccess": {
                 "had_hidden_clients": UA_HIDDEN_KEY in ua,
-                "hidden_clients": [str(x) for x in existing_raw] if isinstance(existing_raw, list) else None,
+                "hidden_clients": [x for x in existing_raw if isinstance(x, str)] if isinstance(existing_raw, list) else None,
                 "added_clients": newly_added,
             },
             "axvisual_currenthost": {
@@ -1066,7 +1137,7 @@ def cmd_hide(paths: Dict[str, Optional[str]], extra_bundles: List[str], dry_run:
         "mode": paths["mode"],
         "universalaccess": {
             "had_hidden_clients": UA_HIDDEN_KEY in ua,
-            "hidden_clients": [str(x) for x in existing_raw] if isinstance(existing_raw, list) else None,
+            "hidden_clients": [x for x in existing_raw if isinstance(x, str)] if isinstance(existing_raw, list) else None,
             "added_clients": newly_added,
         },
         "axvisual_currenthost": {
@@ -1258,8 +1329,10 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
         updated_entries = clone_plist_value(entries)
         idx, _, _ = find_tracked_entry(updated_entries, AX_VISUAL_BUNDLE)
         if cc_bak.get("had_entry"):
-            orig_key = decode_json_plist_value(cc_bak.get("entry_key")) or make_bundle_key_dict(AX_VISUAL_BUNDLE)
-            orig_val = decode_json_plist_value(cc_bak.get("entry_value"))
+            orig_key = decode_json_plist_value(cc_bak.get("entry_key"), field_name="controlcenter.entry_key")
+            if not isinstance(orig_key, dict):
+                orig_key = make_bundle_key_dict(AX_VISUAL_BUNDLE)
+            orig_val = decode_json_plist_value(cc_bak.get("entry_value"), field_name="controlcenter.entry_value")
             if not isinstance(orig_val, dict):
                 orig_val = make_tracked_value_dict(AX_VISUAL_BUNDLE, bool(cc_bak.get("entry_is_allowed", True)))
             if idx is not None:
@@ -1267,7 +1340,7 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
                 updated_entries[idx + 1] = orig_val
             else:
                 target_idx = cc_bak.get("entry_index")
-                if not isinstance(target_idx, int) or target_idx < 0 or target_idx > len(updated_entries) or target_idx % 2 != 0:
+                if isinstance(target_idx, bool) or not isinstance(target_idx, int) or target_idx < 0 or target_idx > len(updated_entries) or target_idx % 2 != 0:
                     target_idx = 0
                 updated_entries.insert(target_idx, orig_val)
                 updated_entries.insert(target_idx, orig_key)
@@ -1278,9 +1351,9 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
     if paths["mode"] == "fixture":
         ua_new = dict(state["ua"])
         current_raw = state["ua"].get(UA_HIDDEN_KEY)
-        current_ids = dedupe_preserve_order([str(x) for x in current_raw]) if isinstance(current_raw, list) else []
+        current_ids = dedupe_preserve_order([x for x in current_raw if isinstance(x, str)]) if isinstance(current_raw, list) else []
         orig_ids = (
-            [str(x) for x in ua_bak["hidden_clients"]]
+            [x for x in ua_bak["hidden_clients"] if isinstance(x, str)]
             if ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list)
             else []
         )
@@ -1329,9 +1402,9 @@ def cmd_restore(paths: Dict[str, Optional[str]], dry_run: bool) -> int:
             write_plist_file_atomic(paths["cc"], cc_new)  # type: ignore[arg-type]
     else:
         current_raw = state["ua"].get(UA_HIDDEN_KEY)
-        current_ids = dedupe_preserve_order([str(x) for x in current_raw]) if isinstance(current_raw, list) else []
+        current_ids = dedupe_preserve_order([x for x in current_raw if isinstance(x, str)]) if isinstance(current_raw, list) else []
         restore_ids = (
-            [str(x) for x in ua_bak["hidden_clients"]]
+            [x for x in ua_bak["hidden_clients"] if isinstance(x, str)]
             if ua_bak.get("had_hidden_clients") and isinstance(ua_bak.get("hidden_clients"), list)
             else []
         )
@@ -1430,14 +1503,12 @@ def parse_args(argv: List[str]) -> Tuple[str, List[str], bool, bool, Optional[st
             as_json = True
         elif arg == "--bundle":
             i += 1
-            if i >= len(argv) or not argv[i].strip():
+            if i >= len(argv):
                 raise IndicatorError("Missing value for --bundle.")
-            extra_bundles.append(argv[i])
+            extra_bundles.append(validate_bundle_arg(argv[i]))
         elif arg.startswith("--bundle="):
             val = arg[len("--bundle=") :]
-            if not val.strip():
-                raise IndicatorError("Missing value for --bundle.")
-            extra_bundles.append(val)
+            extra_bundles.append(validate_bundle_arg(val))
         elif arg == "--fixture-dir":
             i += 1
             if i >= len(argv) or not argv[i].strip():

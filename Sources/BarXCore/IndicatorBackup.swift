@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 
 /// Wire-compatible encoded plist value matching `scripts/hide-ax-indicator.sh` (`backup.json` v1).
@@ -26,7 +25,9 @@ public struct EncodedPlistValue: Codable, Sendable, Equatable {
         guard type == "bplist_b64",
               let data,
               let raw = Data(base64Encoded: data),
+              !raw.isEmpty,
               let decoded = try? PropertyListSerialization.propertyList(from: raw, options: [], format: nil),
+              CFGetTypeID(decoded as AnyObject) == CFBooleanGetTypeID(),
               let flag = decoded as? Bool
         else {
             return nil
@@ -145,7 +146,7 @@ public struct IndicatorBackup: Codable, Sendable, Equatable {
             : []
 
         if let addedRaw = section.added_clients {
-            let addedSet = Set(addedRaw.map(ControlCenterAllowlist.normalizeIdentityKey))
+            let addedSet = Set(dedupePreservingOrder(addedRaw))
             var targetIDs = currentNorm.filter { !addedSet.contains($0) }
             for id in restoreIDs where !targetIDs.contains(id) {
                 targetIDs.append(id)
@@ -279,33 +280,11 @@ public struct IndicatorBackupStore: Sendable {
     }
 
     public func save(_ backup: IndicatorBackup) throws {
-        let fm = FileManager.default
-        let dir = fileURL.deletingLastPathComponent()
-        let dirExisted = fm.fileExists(atPath: dir.path)
-        if !dirExisted {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            _ = chmod(dir.path, 0o700)
-        }
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         var data = try encoder.encode(backup)
         data.append(0x0A)
-
-        let tmpURL = dir.appendingPathComponent(".backup-\(UUID().uuidString).json")
-        do {
-            try data.write(to: tmpURL, options: .atomic)
-            _ = chmod(tmpURL.path, 0o600)
-            if fm.fileExists(atPath: fileURL.path) {
-                _ = try fm.replaceItemAt(fileURL, withItemAt: tmpURL)
-            } else {
-                try fm.moveItem(at: tmpURL, to: fileURL)
-            }
-            _ = chmod(fileURL.path, 0o600)
-        } catch {
-            try? fm.removeItem(at: tmpURL)
-            throw error
-        }
+        try AtomicFileStore.writeIfChanged(data, to: fileURL, enforceExistingDirectoryPermissions: false)
     }
 
     public func clear() {

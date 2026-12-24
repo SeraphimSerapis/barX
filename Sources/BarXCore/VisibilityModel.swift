@@ -71,6 +71,8 @@ public struct HotKeySpec: Codable, Equatable, Sendable {
 
 public struct BarXConfig: Codable, Equatable, Sendable {
     public static let currentSchemaVersion = 2
+    public static let autoRehideSecondsRange: ClosedRange<Double> = 0...300
+    public static let clockZoneWidthRange: ClosedRange<Double> = 140...360
 
     public var schemaVersion: Int
     public var appRules: [String: VisibilityTier]
@@ -157,10 +159,22 @@ public struct BarXConfig: Codable, Equatable, Sendable {
         self.defaultVisibility = (try? container.decodeIfPresent(VisibilityTier.self, forKey: .defaultVisibility)) ?? defaults.defaultVisibility
         self.hiddenSystemItems = (try? container.decodeIfPresent(Set<Int>.self, forKey: .hiddenSystemItems)) ?? defaults.hiddenSystemItems
         self.revealMode = (try? container.decodeIfPresent(RevealMode.self, forKey: .revealMode)) ?? defaults.revealMode
-        self.autoRehideSeconds = (try? container.decodeIfPresent(Double.self, forKey: .autoRehideSeconds)) ?? defaults.autoRehideSeconds
+        if let seconds = try? container.decodeIfPresent(Double.self, forKey: .autoRehideSeconds),
+           seconds.isFinite,
+           Self.autoRehideSecondsRange.contains(seconds) {
+            self.autoRehideSeconds = seconds
+        } else {
+            self.autoRehideSeconds = defaults.autoRehideSeconds
+        }
         self.hoverToReveal = (try? container.decodeIfPresent(Bool.self, forKey: .hoverToReveal)) ?? defaults.hoverToReveal
         self.clockZoneFixEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .clockZoneFixEnabled)) ?? defaults.clockZoneFixEnabled
-        self.clockZoneWidth = (try? container.decodeIfPresent(Double.self, forKey: .clockZoneWidth)) ?? defaults.clockZoneWidth
+        if let width = try? container.decodeIfPresent(Double.self, forKey: .clockZoneWidth),
+           width.isFinite,
+           Self.clockZoneWidthRange.contains(width) {
+            self.clockZoneWidth = width
+        } else {
+            self.clockZoneWidth = defaults.clockZoneWidth
+        }
         self.hideProtectionIndicator = (try? container.decodeIfPresent(Bool.self, forKey: .hideProtectionIndicator)) ?? defaults.hideProtectionIndicator
         self.ipcEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .ipcEnabled)) ?? defaults.ipcEnabled
         self.iconStyle = (try? container.decodeIfPresent(StatusIconStyle.self, forKey: .iconStyle)) ?? defaults.iconStyle
@@ -201,20 +215,10 @@ public final class BarXConfigStore: Sendable {
     }
 
     public func save(_ config: BarXConfig) throws {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        try fm.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-        )
-        _ = chmod(directory.path, 0o700)
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(config)
-        try data.write(to: url, options: .atomic)
-        _ = chmod(url.path, 0o600)
+        try AtomicFileStore.writeIfChanged(data, to: url, enforceExistingDirectoryPermissions: true)
     }
 }
 
@@ -270,20 +274,10 @@ public struct ManagedHiddenLedgerStore: Sendable {
     }
 
     public func save(_ bundleIDs: Set<String>) throws {
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        try fm.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-        )
-        _ = chmod(directory.path, 0o700)
-
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(bundleIDs.sorted())
-        try data.write(to: url, options: .atomic)
-        _ = chmod(url.path, 0o600)
+        try AtomicFileStore.writeIfChanged(data, to: url, enforceExistingDirectoryPermissions: true)
     }
 
     public func clear() {

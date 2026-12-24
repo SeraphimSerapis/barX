@@ -166,4 +166,39 @@ struct IndicatorBackupTests {
         #expect(deletePlan.unhideIDs == ["com.barx.Only"])
         #expect(deletePlan.shouldDeleteKeyWhenEmpty == true)
     }
+
+    @Test func storeSkipsRedundantDiskWritesWhenBackupUnchanged() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("barx-backup-noop-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fileURL = dir.appendingPathComponent("backup.json")
+        let store = IndicatorBackupStore(fileURL: fileURL)
+        let backup = IndicatorBackup(
+            version: 1,
+            mode: "live",
+            universalaccess: .init(had_hidden_clients: false, hidden_clients: nil, added_clients: ["com.example.App"]),
+            axvisual_currenthost: .init(managed: false, had_visible_cc: false),
+            axvisual_anyhost: .init(managed: false, had_visible_cc: false),
+            controlcenter: .init(managed: false, had_tracked_applications: false, had_entry: false)
+        )
+
+        try store.save(backup)
+        var before = stat()
+        #expect(lstat(fileURL.path, &before) == 0)
+
+        try store.save(backup)
+        var after = stat()
+        #expect(lstat(fileURL.path, &after) == 0)
+        #expect(before.st_ino == after.st_ino)
+        #expect(before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec)
+        #expect(before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+
+        #expect(chmod(fileURL.path, 0o644) == 0)
+        try store.save(backup)
+        var repaired = stat()
+        #expect(lstat(fileURL.path, &repaired) == 0)
+        #expect(repaired.st_ino == before.st_ino)
+        #expect((repaired.st_mode & 0o7777) == 0o600)
+    }
 }
